@@ -58,6 +58,7 @@ jobs:
           php tests/assert-native-platform.php
           php tests/assert-native-runtime.php
           php tests/assert-native-trace-path.php
+          php tests/native-ast-parity.php native/tests/fixtures/syntax-coverage.php $(find src -name '*.php')
           php tests/assert-native-install.php
       - name: Verify static musl engine and PHP adapter in Alpine
         if: matrix.target != ''

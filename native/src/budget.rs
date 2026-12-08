@@ -651,6 +651,11 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                     break;
                 }
                 "Stmt_Nop" => {}
+                "Stmt_Echo" => {
+                    for value in array(&stmt["exprs"]) {
+                        sum = sum.plus(self.expr(value, class, file, &mut env, stack));
+                    }
+                }
                 _ => {
                     sum = sum.plus(Estimate::unknown(format!(
                         "unsupported statement {} at {file}:{}",
@@ -947,6 +952,28 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                 }
                 sum
             }
+            "Expr_Match" => {
+                let condition = self.expr(&expr["cond"], class, file, env, stack);
+                // Arm conditions run in order until one matches: all may run, none is guaranteed.
+                let mut conditions = Estimate::zero();
+                let mut bodies: Option<Estimate> = None;
+                for arm in array(&expr["arms"]) {
+                    for test in array(&arm["conds"]) {
+                        conditions =
+                            conditions.plus(self.expr(test, class, file, &mut env.clone(), stack));
+                    }
+                    let body = self.expr(&arm["body"], class, file, &mut env.clone(), stack);
+                    bodies = Some(match bodies {
+                        Some(previous) => previous.branch(body),
+                        None => body,
+                    });
+                }
+                conditions.lower = 0;
+                invalidate_assignments(expr, env);
+                condition
+                    .plus(conditions)
+                    .plus(bodies.unwrap_or_else(Estimate::zero))
+            }
             "Expr_Ternary" => {
                 let condition = self.expr(&expr["cond"], class, file, env, stack);
                 let yes = if expr["if"].is_null() {
@@ -1170,20 +1197,29 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         {
             return value;
         }
-        let constant =
-            if kind(node) == "Expr_ClassConstFetch" && kind(&node["name"]) == "Identifier" {
-                self.class_name(&node["class"], class).map(|owner| {
-                    format!(
-                        "{}::{}",
-                        owner.to_ascii_lowercase(),
-                        string(&node["name"]["name"])
-                    )
-                })
-            } else if kind(node) == "Expr_ConstFetch" {
-                Some(name(&node["name"]))
-            } else {
-                None
-            };
+        let constant = if kind(node) == "Expr_ClassConstFetch"
+            && kind(&node["name"]) == "Identifier"
+        {
+            self.class_name(&node["class"], class).map(|owner| {
+                format!(
+                    "{}::{}",
+                    owner.to_ascii_lowercase(),
+                    string(&node["name"]["name"])
+                )
+            })
+        } else if kind(node) == "Expr_ConstFetch" {
+            // Unqualified constants resolve like functions: namespaced first, then global.
+            let namespaced = &node["name"]["attributes"]["namespacedName"];
+            Some(
+                if is_name(namespaced) && self.program.constants.contains_key(&name(namespaced)) {
+                    name(namespaced)
+                } else {
+                    name(&node["name"])
+                },
+            )
+        } else {
+            None
+        };
         if let Some(model) = constant.and_then(|key| self.program.constants.get(&key)) {
             return self.bound(
                 &model["node"],
@@ -2720,6 +2756,11 @@ fn invalidate_target(node: &Value, scope: &mut Scope) {
         scope.values.remove(key);
     } else if kind(node) == "Expr_ArrayDimFetch" {
         invalidate_target(&node["var"], scope);
+    } else if kind(node) == "Expr_List" || kind(node) == "Expr_Array" {
+        // Destructuring assigns every nested target.
+        for item in array(&node["items"]) {
+            invalidate_target(&item["value"], scope);
+        }
     }
 }
 
@@ -2783,7 +2824,9 @@ fn literal_count(node: &Value) -> Option<i64> {
 
 fn exits(stmts: &[Value]) -> bool {
     stmts.iter().any(|n| {
-        kind(n) == "Stmt_Return" || kind(n) == "Stmt_Expression" && kind(&n["expr"]) == "Expr_Throw"
+        kind(n) == "Stmt_Return"
+            || kind(n) == "Stmt_Expression"
+                && ["Expr_Throw", "Expr_Exit"].contains(&kind(&n["expr"]))
     })
 }
 fn php_class(node_type: &str) -> String {
@@ -3498,6 +3541,52 @@ mod tests {
             &[],
         );
         assert_eq!(result.upper, Some(0));
+    }
+
+    #[test]
+    fn match_arms_and_destructuring_are_evaluated_soundly() {
+        let source = r#"<?php
+        namespace MatchBudget;
+        use Doctrine\DBAL\Connection;
+        final class Controller {
+            public function __construct(private Connection $db) {}
+            private function query(): int { $this->db->executeQuery('SELECT 1'); return 1; }
+            public function armBody(int $kind): void { match ($kind) { 1 => $this->query(), default => 0 }; }
+            public function allArms(int $kind): void { match ($kind) { 1 => $this->query(), default => $this->query() + $this->query() }; }
+            public function armCondition(int $kind): void { match (true) { $kind > $this->query() => 0, default => 1 }; }
+            public function subject(): void { match ($this->query()) { default => 0 }; }
+            public function echoed(): void { echo $this->query(); }
+            public function guarded(bool $stop): void { if ($stop) { exit(1); } $this->query(); }
+            public function destructured(): void { $cb = $this->query(...); [$cb] = [static fn() => 0]; $cb(); }
+        }
+        "#;
+        let mut program = Program::default();
+        program.index_source(
+            crate::syntax::parse(source).unwrap(),
+            "Controller.php",
+            &Env::new(),
+            &BTreeMap::new(),
+        );
+        for (method, lower, upper) in [
+            ("armBody", 0, Some(1)),
+            ("allArms", 1, Some(2)),
+            ("armCondition", 0, Some(1)),
+            ("subject", 1, Some(1)),
+            ("echoed", 1, Some(1)),
+            ("guarded", 0, Some(1)),
+            ("destructured", 0, None),
+        ] {
+            let result = Evaluator::new(&program, false, |_, _| Value::Null).method(
+                "MatchBudget\\Controller",
+                method,
+                &[],
+            );
+            assert_eq!(
+                (result.lower, result.upper),
+                (lower, upper),
+                "{method}: {result:?}"
+            );
+        }
     }
 
     #[test]

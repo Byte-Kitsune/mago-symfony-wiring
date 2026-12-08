@@ -75,11 +75,64 @@ impl Emitter<'_, '_> {
             Hint::Identifier(id) => self.name(id,false),
             Hint::Nullable(n) => self.node("NullableType",n.span(),json!({"type":self.hint(n.hint)?})),
             Hint::Parenthesized(n) => self.hint(n.hint)?,
-            Hint::Union(n) => self.node("UnionType",n.span(),json!({"types":[self.hint(n.left)?,self.hint(n.right)?]})),
-            Hint::Intersection(n) => self.node("IntersectionType",n.span(),json!({"types":[self.hint(n.left)?,self.hint(n.right)?]})),
+            Hint::Union(n) => self.node("UnionType",n.span(),json!({"types":self.hint_members(hint,true)?})),
+            Hint::Intersection(n) => self.node("IntersectionType",n.span(),json!({"types":self.hint_members(hint,false)?})),
+            Hint::Self_(k) | Hint::Static(k) | Hint::Parent(k) => self.node("Name",k.span(),json!({"name":self.slice(k.span())})),
             _ => self.node("Identifier",hint.span(),json!({"name":&self.source[hint.span().start.offset as usize..hint.span().end.offset as usize]})),
         };
         Ok(value)
+    }
+    fn slice(&self, span: Span) -> &str {
+        &self.source[span.start.offset as usize..span.end.offset as usize]
+    }
+    /// Flattens nested binary union (or intersection) hints into php-parser's flat type list.
+    fn hint_members(&self, hint: &Hint<'_>, union: bool) -> Result<Vec<Value>> {
+        match hint {
+            Hint::Union(n) if union => Ok([
+                self.hint_members(n.left, true)?,
+                self.hint_members(n.right, true)?,
+            ]
+            .concat()),
+            Hint::Intersection(n) if !union => Ok([
+                self.hint_members(n.left, false)?,
+                self.hint_members(n.right, false)?,
+            ]
+            .concat()),
+            Hint::Parenthesized(n) if !union => self.hint_members(n.hint, false),
+            _ => Ok(vec![self.hint(hint)?]),
+        }
+    }
+    fn direct(&self, v: &DirectVariable<'_>) -> Value {
+        self.node(
+            "Expr_Variable",
+            v.span(),
+            json!({"name":text(v.name).trim_start_matches('$')}),
+        )
+    }
+    fn exprs<'x>(
+        &self,
+        values: impl IntoIterator<Item = &'x &'x Expression<'x>>,
+    ) -> Result<Vec<Value>> {
+        values.into_iter().map(|e| self.expr(e)).collect()
+    }
+    /// Destructuring targets are `Expr_List` in php-parser, also for the short `[...]` form.
+    fn target(&self, expr: &Expression<'_>) -> Result<Value> {
+        match expr {
+            Expression::Array(a) => self.list(expr.span(), &a.elements, 2),
+            Expression::List(a) => self.list(expr.span(), &a.elements, 1),
+            _ => self.expr(expr),
+        }
+    }
+    fn list(
+        &self,
+        span: Span,
+        items: &TokenSeparatedSequence<'_, ArrayElement<'_>>,
+        list_kind: u8,
+    ) -> Result<Value> {
+        let mut node = self.array(span, items, true)?;
+        node["nodeType"] = json!("Expr_List");
+        node["attributes"]["kind"] = json!(list_kind);
+        Ok(node)
     }
     fn selector(&self, selector: &ClassLikeMemberSelector<'_>) -> Result<Value> {
         match selector {
@@ -96,7 +149,16 @@ impl Emitter<'_, '_> {
                 v.span(),
                 json!({"name":text(v.name).trim_start_matches('$')}),
             )),
-            _ => Err("Unsupported native syntax: indirect variable".into()),
+            Variable::Indirect(v) => Ok(self.node(
+                "Expr_Variable",
+                v.span(),
+                json!({"name":self.expr(v.expression)?}),
+            )),
+            Variable::Nested(v) => Ok(self.node(
+                "Expr_Variable",
+                v.span(),
+                json!({"name":self.variable(v.variable)?}),
+            )),
         }
     }
     fn args(&self, list: &ArgumentList<'_>) -> Result<Vec<Value>> {
@@ -152,7 +214,9 @@ impl Emitter<'_, '_> {
                 Modifier::Abstract(_) => 16,
                 Modifier::Final(_) => 32,
                 Modifier::Readonly(_) => 64,
-                _ => 0,
+                Modifier::PublicSet(_) => 128,
+                Modifier::ProtectedSet(_) => 256,
+                Modifier::PrivateSet(_) => 512,
             })
             .fold(0, |a, b| a | b)
     }
@@ -163,6 +227,7 @@ impl Emitter<'_, '_> {
         &self,
         span: Span,
         items: &TokenSeparatedSequence<'_, ArrayElement<'_>>,
+        destructuring: bool,
     ) -> Result<Value> {
         let items: Result<Vec<_>> = items
             .iter()
@@ -173,10 +238,21 @@ impl Emitter<'_, '_> {
                     ArrayElement::Variadic(a) => (Value::Null, a.value, true),
                     ArrayElement::Missing(_) => return Ok(Value::Null),
                 };
+                let (value, by_ref) = match value {
+                    Expression::UnaryPrefix(reference) if reference.operator.is_reference() => {
+                        (reference.operand, true)
+                    }
+                    value => (value, false),
+                };
+                let value = if destructuring {
+                    self.target(value)?
+                } else {
+                    self.expr(value)?
+                };
                 Ok(self.node(
                     "ArrayItem",
                     item.span(),
-                    json!({"key":key,"value":self.expr(value)?,"unpack":unpack,"byRef":false}),
+                    json!({"key":key,"value":value,"unpack":unpack,"byRef":by_ref}),
                 ))
             })
             .collect();
@@ -187,12 +263,13 @@ impl Emitter<'_, '_> {
         Ok(match expr {
             Expression::Parenthesized(p) => self.expr(p.expression)?,
             Expression::Variable(v) => self.variable(v)?,
-            Expression::Identifier(id) => self.node("Expr_ConstFetch",span,json!({"name":self.name(id,false)})),
-            Expression::ConstantAccess(c) => self.node("Expr_ConstFetch",span,json!({"name":self.name(&c.name,false)})),
+            Expression::Identifier(id) => self.node("Expr_ConstFetch",span,json!({"name":self.name(id,true)})),
+            Expression::ConstantAccess(c) => self.node("Expr_ConstFetch",span,json!({"name":self.name(&c.name,true)})),
             Expression::Literal(value) => match value {
                 Literal::String(v) => self.node("Scalar_String",span,json!({"value":std::str::from_utf8(v.value.ok_or("Unsupported native syntax: undecoded string")?).map_err(|_|"Unsupported native syntax: binary string")?})),
                 Literal::Integer(v) => self.node("Scalar_Int",span,json!({"value":i64::try_from(v.value.ok_or("Unsupported native syntax: integer literal")?).map_err(|_|"Unsupported native syntax: large integer")?})),
-                Literal::Float(v) => self.node("Scalar_Float",span,json!({"value":v.value.0})),
+                Literal::Float(v) if v.value.0.is_finite() => self.node("Scalar_Float",span,json!({"value":v.value.0})),
+                Literal::Float(_) => return Err("Unsupported native syntax: non-finite float literal".into()),
                 Literal::True(_) | Literal::False(_) | Literal::Null(_) => self.node("Expr_ConstFetch",span,json!({"name":self.node("Name",span,json!({"name":&self.source[span.start.offset as usize..span.end.offset as usize]}))})),
             },
             Expression::Instantiation(n) => self.node("Expr_New",span,json!({"class":self.class_expr(n.class)?,"args":n.argument_list.as_ref().map(|a|self.args(a)).transpose()?.unwrap_or_default()})),
@@ -210,17 +287,36 @@ impl Emitter<'_, '_> {
             Expression::Access(a) => match a {
                 Access::Property(a) => self.node("Expr_PropertyFetch",span,json!({"var":self.expr(a.object)?,"name":self.selector(&a.property)?})),
                 Access::NullSafeProperty(a) => self.node("Expr_NullsafePropertyFetch",span,json!({"var":self.expr(a.object)?,"name":self.selector(&a.property)?})),
-                Access::StaticProperty(a) => self.node("Expr_StaticPropertyFetch",span,json!({"class":self.class_expr(a.class)?,"name":self.variable(&a.property)?})),
+                Access::StaticProperty(a) => self.node("Expr_StaticPropertyFetch",span,json!({"class":self.class_expr(a.class)?,"name":match &a.property { Variable::Direct(v) => self.node("VarLikeIdentifier",v.span(),json!({"name":text(v.name).trim_start_matches('$')})), v => self.variable(v)? }})),
                 Access::ClassConstant(a) => self.node("Expr_ClassConstFetch",span,json!({"class":self.class_expr(a.class)?,"name":match &a.constant { ClassLikeConstantSelector::Identifier(id) => self.identifier(id), ClassLikeConstantSelector::Expression(e) => self.expr(e.expression)?, _ => return Err("Unsupported native syntax: missing constant selector".into()) }})),
             },
             Expression::Assignment(a) => {
                 if let Expression::UnaryPrefix(reference) = a.rhs && reference.operator.is_reference() {
-                    self.node("Expr_AssignRef",span,json!({"var":self.expr(a.lhs)?,"expr":self.expr(reference.operand)?}))
-                } else { self.node(if a.operator.is_assign() { "Expr_Assign" } else { match &a.operator { AssignmentOperator::Addition(_) => "Expr_AssignOp_Plus", AssignmentOperator::Subtraction(_) => "Expr_AssignOp_Minus", _ => return Err("Unsupported native syntax: assignment operator".into()) } },span,json!({"var":self.expr(a.lhs)?,"expr":self.expr(a.rhs)?})) }
+                    self.node("Expr_AssignRef",span,json!({"var":self.target(a.lhs)?,"expr":self.expr(reference.operand)?}))
+                } else {
+                    let kind = match &a.operator {
+                        AssignmentOperator::Assign(_) => "Expr_Assign",
+                        AssignmentOperator::Addition(_) => "Expr_AssignOp_Plus",
+                        AssignmentOperator::Subtraction(_) => "Expr_AssignOp_Minus",
+                        AssignmentOperator::Multiplication(_) => "Expr_AssignOp_Mul",
+                        AssignmentOperator::Division(_) => "Expr_AssignOp_Div",
+                        AssignmentOperator::Modulo(_) => "Expr_AssignOp_Mod",
+                        AssignmentOperator::Exponentiation(_) => "Expr_AssignOp_Pow",
+                        AssignmentOperator::Concat(_) => "Expr_AssignOp_Concat",
+                        AssignmentOperator::BitwiseAnd(_) => "Expr_AssignOp_BitwiseAnd",
+                        AssignmentOperator::BitwiseOr(_) => "Expr_AssignOp_BitwiseOr",
+                        AssignmentOperator::BitwiseXor(_) => "Expr_AssignOp_BitwiseXor",
+                        AssignmentOperator::LeftShift(_) => "Expr_AssignOp_ShiftLeft",
+                        AssignmentOperator::RightShift(_) => "Expr_AssignOp_ShiftRight",
+                        AssignmentOperator::Coalesce(_) => "Expr_AssignOp_Coalesce",
+                    };
+                    let var = if kind == "Expr_Assign" { self.target(a.lhs)? } else { self.expr(a.lhs)? };
+                    self.node(kind,span,json!({"var":var,"expr":self.expr(a.rhs)?}))
+                }
             },
             Expression::Binary(b) => {
                 if matches!(b.operator,BinaryOperator::Instanceof(_)) { self.node("Expr_Instanceof",span,json!({"expr":self.expr(b.lhs)?,"class":self.class_expr(b.rhs)?})) }
-                else { let operator = match b.operator { BinaryOperator::Addition(_) => "Plus", BinaryOperator::Subtraction(_) => "Minus", BinaryOperator::Multiplication(_) => "Mul", BinaryOperator::Division(_) => "Div", BinaryOperator::Modulo(_) => "Mod", BinaryOperator::Equal(_) => "Equal", BinaryOperator::NotEqual(_) | BinaryOperator::AngledNotEqual(_) => "NotEqual", BinaryOperator::Identical(_) => "Identical", BinaryOperator::NotIdentical(_) => "NotIdentical", BinaryOperator::LessThan(_) => "Smaller", BinaryOperator::LessThanOrEqual(_) => "SmallerOrEqual", BinaryOperator::GreaterThan(_) => "Greater", BinaryOperator::GreaterThanOrEqual(_) => "GreaterOrEqual", BinaryOperator::And(_) => "BooleanAnd", BinaryOperator::Or(_) => "BooleanOr", BinaryOperator::NullCoalesce(_) => "Coalesce", BinaryOperator::StringConcat(_) => "Concat", _ => return Err("Unsupported native syntax: binary operator".into()) }; self.node(&format!("Expr_BinaryOp_{operator}"),span,json!({"left":self.expr(b.lhs)?,"right":self.expr(b.rhs)?})) }
+                else { let operator = match b.operator { BinaryOperator::Addition(_) => "Plus", BinaryOperator::Subtraction(_) => "Minus", BinaryOperator::Multiplication(_) => "Mul", BinaryOperator::Division(_) => "Div", BinaryOperator::Modulo(_) => "Mod", BinaryOperator::Equal(_) => "Equal", BinaryOperator::NotEqual(_) | BinaryOperator::AngledNotEqual(_) => "NotEqual", BinaryOperator::Identical(_) => "Identical", BinaryOperator::NotIdentical(_) => "NotIdentical", BinaryOperator::LessThan(_) => "Smaller", BinaryOperator::LessThanOrEqual(_) => "SmallerOrEqual", BinaryOperator::GreaterThan(_) => "Greater", BinaryOperator::GreaterThanOrEqual(_) => "GreaterOrEqual", BinaryOperator::And(_) => "BooleanAnd", BinaryOperator::Or(_) => "BooleanOr", BinaryOperator::NullCoalesce(_) => "Coalesce", BinaryOperator::StringConcat(_) => "Concat", BinaryOperator::Exponentiation(_) => "Pow", BinaryOperator::BitwiseAnd(_) => "BitwiseAnd", BinaryOperator::BitwiseOr(_) => "BitwiseOr", BinaryOperator::BitwiseXor(_) => "BitwiseXor", BinaryOperator::LeftShift(_) => "ShiftLeft", BinaryOperator::RightShift(_) => "ShiftRight", BinaryOperator::Spaceship(_) => "Spaceship", BinaryOperator::LowAnd(_) => "LogicalAnd", BinaryOperator::LowOr(_) => "LogicalOr", BinaryOperator::LowXor(_) => "LogicalXor", BinaryOperator::Instanceof(_) => unreachable!() }; self.node(&format!("Expr_BinaryOp_{operator}"),span,json!({"left":self.expr(b.lhs)?,"right":self.expr(b.rhs)?})) }
             },
             Expression::Yield(y) => match y {
                 Yield::Value(y) => self.node("Expr_Yield",span,json!({"key":null,"value":y.value.map(|v|self.expr(v)).transpose()?})),
@@ -229,15 +325,88 @@ impl Emitter<'_, '_> {
             },
             Expression::Pipe(p) => self.node("Expr_BinaryOp_Pipe",span,json!({"left":self.expr(p.input)?,"right":self.expr(p.callable)?})),
             Expression::Conditional(c) => self.node("Expr_Ternary",span,json!({"cond":self.expr(c.condition)?,"if":c.then.map(|e|self.expr(e)).transpose()?,"else":self.expr(c.r#else)?})),
-            Expression::Array(a) => self.array(span,&a.elements)?,
-            Expression::LegacyArray(a) => self.array(span,&a.elements)?,
+            Expression::Array(a) => self.array(span,&a.elements,false)?,
+            Expression::LegacyArray(a) => self.array(span,&a.elements,false)?,
+            Expression::List(a) => self.list(span,&a.elements,1)?,
             Expression::ArrayAccess(a) => self.node("Expr_ArrayDimFetch",span,json!({"var":self.expr(a.array)?,"dim":self.expr(a.index)?})),
             Expression::ArrayAppend(a) => self.node("Expr_ArrayDimFetch",span,json!({"var":self.expr(a.array)?,"dim":null})),
             Expression::Throw(t) => self.node("Expr_Throw",span,json!({"expr":self.expr(t.exception)?})),
-            Expression::UnaryPrefix(u) => self.node(match u.operator { UnaryPrefixOperator::Not(_) => "Expr_BooleanNot", UnaryPrefixOperator::Negation(_) => "Expr_UnaryMinus", UnaryPrefixOperator::Plus(_) => "Expr_UnaryPlus", UnaryPrefixOperator::PreIncrement(_) => "Expr_PreInc", UnaryPrefixOperator::PreDecrement(_) => "Expr_PreDec", _ => return Err("Unsupported native syntax: unary prefix".into()) },span,json!({"expr":self.expr(u.operand)?})),
+            Expression::UnaryPrefix(u) => { let kind = match u.operator { UnaryPrefixOperator::Not(_) => "Expr_BooleanNot", UnaryPrefixOperator::Negation(_) => "Expr_UnaryMinus", UnaryPrefixOperator::Plus(_) => "Expr_UnaryPlus", UnaryPrefixOperator::PreIncrement(_) => "Expr_PreInc", UnaryPrefixOperator::PreDecrement(_) => "Expr_PreDec", UnaryPrefixOperator::BitwiseNot(_) => "Expr_BitwiseNot", UnaryPrefixOperator::ErrorControl(_) => "Expr_ErrorSuppress",
+                UnaryPrefixOperator::ArrayCast(..) => "Expr_Cast_Array", UnaryPrefixOperator::BoolCast(..) | UnaryPrefixOperator::BooleanCast(..) => "Expr_Cast_Bool", UnaryPrefixOperator::DoubleCast(..) | UnaryPrefixOperator::RealCast(..) | UnaryPrefixOperator::FloatCast(..) => "Expr_Cast_Double",
+                UnaryPrefixOperator::IntCast(..) | UnaryPrefixOperator::IntegerCast(..) => "Expr_Cast_Int", UnaryPrefixOperator::ObjectCast(..) => "Expr_Cast_Object", UnaryPrefixOperator::UnsetCast(..) => "Expr_Cast_Unset", UnaryPrefixOperator::StringCast(..) | UnaryPrefixOperator::BinaryCast(..) => "Expr_Cast_String", UnaryPrefixOperator::VoidCast(..) => "Expr_Cast_Void",
+                UnaryPrefixOperator::Reference(_) => return Err("Unsupported native syntax: reference outside assignment, array or foreach".into()) };
+                // php-parser names the operand of ++/-- `var`, of every other prefix operator `expr`.
+                let field = if matches!(u.operator, UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_)) { "var" } else { "expr" };
+                self.node(kind,span,json!({field:self.expr(u.operand)?})) },
             Expression::UnaryPostfix(u) => self.node(match u.operator { UnaryPostfixOperator::PostIncrement(_) => "Expr_PostInc", UnaryPostfixOperator::PostDecrement(_) => "Expr_PostDec" },span,json!({"var":self.expr(u.operand)?})),
             Expression::Closure(c) => self.node("Expr_Closure",span,json!({"params":self.params(&c.parameter_list)?,"uses":c.use_clause.as_ref().map(|u| u.variables.iter().map(|v|self.node("ClosureUse",v.span(),json!({"var":self.node("Expr_Variable",v.variable.span(),json!({"name":text(v.variable.name).trim_start_matches('$')})),"byRef":v.ampersand.is_some()}))).collect::<Vec<_>>()).unwrap_or_default(),"stmts":self.statements(c.body.statements.as_slice())?,"attrGroups":self.attrs(&c.attribute_lists)?,"returnType":c.return_type_hint.as_ref().map(|h|self.hint(&h.hint)).transpose()?,"static":c.r#static.is_some(),"byRef":c.ampersand.is_some()})),
             Expression::ArrowFunction(c) => self.node("Expr_ArrowFunction",span,json!({"params":self.params(&c.parameter_list)?,"expr":self.expr(c.expression)?,"attrGroups":self.attrs(&c.attribute_lists)?,"returnType":c.return_type_hint.as_ref().map(|h|self.hint(&h.hint)).transpose()?,"static":c.r#static.is_some(),"byRef":c.ampersand.is_some()})),
+            Expression::Clone(c) => self.node("Expr_Clone",span,json!({"expr":self.expr(c.object)?})),
+            Expression::Match(m) => self.node("Expr_Match",span,json!({"cond":self.expr(m.expression)?,"arms":m.arms.iter().map(|arm| Ok(match arm {
+                MatchArm::Expression(a) => self.node("MatchArm",arm.span(),json!({"conds":self.exprs(a.conditions.iter())?,"body":self.expr(a.expression)?})),
+                MatchArm::Default(a) => self.node("MatchArm",arm.span(),json!({"conds":null,"body":self.expr(a.expression)?})),
+            })).collect::<Result<Vec<_>>>()?})),
+            Expression::Construct(c) => match c {
+                Construct::Isset(c) => self.node("Expr_Isset",span,json!({"vars":self.exprs(c.values.iter())?})),
+                Construct::Empty(c) => self.node("Expr_Empty",span,json!({"expr":self.expr(c.value)?})),
+                Construct::Eval(c) => self.node("Expr_Eval",span,json!({"expr":self.expr(c.value)?})),
+                Construct::Include(c) => self.node("Expr_Include",span,json!({"expr":self.expr(c.value)?,"type":1})),
+                Construct::IncludeOnce(c) => self.node("Expr_Include",span,json!({"expr":self.expr(c.value)?,"type":2})),
+                Construct::Require(c) => self.node("Expr_Include",span,json!({"expr":self.expr(c.value)?,"type":3})),
+                Construct::RequireOnce(c) => self.node("Expr_Include",span,json!({"expr":self.expr(c.value)?,"type":4})),
+                Construct::Print(c) => self.node("Expr_Print",span,json!({"expr":self.expr(c.value)?})),
+                Construct::Exit(ExitConstruct { arguments, .. }) | Construct::Die(DieConstruct { arguments, .. }) => {
+                    let mut args = arguments.as_ref().map(|a| self.args(a)).transpose()?.unwrap_or_default();
+                    if args.len() > 1 || args.first().is_some_and(|a| a["name"] != Value::Null || a["unpack"] == true) {
+                        return Err("Unsupported native syntax: exit with multiple or named arguments".into());
+                    }
+                    let mut node = self.node("Expr_Exit",span,json!({"expr":args.pop().map(|mut a| a["value"].take())}));
+                    node["attributes"]["kind"] = json!(if matches!(c, Construct::Die(_)) { 2 } else { 1 });
+                    node
+                }
+            },
+            Expression::MagicConstant(m) => self.node(match m {
+                MagicConstant::Line(_) => "Scalar_MagicConst_Line", MagicConstant::File(_) => "Scalar_MagicConst_File", MagicConstant::Directory(_) => "Scalar_MagicConst_Dir",
+                MagicConstant::Trait(_) => "Scalar_MagicConst_Trait", MagicConstant::Method(_) => "Scalar_MagicConst_Method", MagicConstant::Function(_) => "Scalar_MagicConst_Function",
+                MagicConstant::Property(_) => "Scalar_MagicConst_Property", MagicConstant::Namespace(_) => "Scalar_MagicConst_Namespace", MagicConstant::Class(_) => "Scalar_MagicConst_Class",
+            },span,json!({})),
+            Expression::CompositeString(s) => {
+                let parts = s.parts();
+                let shell = matches!(s, CompositeString::ShellExecute(_));
+                if !shell && parts.iter().all(|p| matches!(p, StringPart::Literal(_))) {
+                    let mut value = Vec::new();
+                    for part in parts.iter() { if let StringPart::Literal(l) = part { value.extend_from_slice(l.value.ok_or("Unsupported native syntax: undecoded string")?); } }
+                    self.node("Scalar_String",span,json!({"value":String::from_utf8(value).map_err(|_|"Unsupported native syntax: binary string")?}))
+                } else {
+                    // Mago splits heredoc literals at line/indentation boundaries; php-parser keeps
+                    // one part per literal run and drops empty runs.
+                    let mut out: Vec<Value> = Vec::new();
+                    let mut run: Option<(Span, Vec<u8>)> = None;
+                    let flush = |run: &mut Option<(Span, Vec<u8>)>, out: &mut Vec<Value>| -> Result<()> {
+                        if let Some((span, bytes)) = run.take() && !bytes.is_empty() {
+                            out.push(self.node("InterpolatedStringPart",span,json!({"value":String::from_utf8(bytes).map_err(|_|"Unsupported native syntax: binary string")?})));
+                        }
+                        Ok(())
+                    };
+                    for part in parts.iter() {
+                        match part {
+                            StringPart::Literal(l) => {
+                                let bytes = l.value.ok_or("Unsupported native syntax: undecoded string")?;
+                                match &mut run { Some((span, value)) => { *span = span.join(l.span); value.extend_from_slice(bytes); }, None => run = Some((l.span, bytes.to_vec())) }
+                            }
+                            StringPart::Expression(e) => { flush(&mut run,&mut out)?; out.push(self.expr(e)?); }
+                            StringPart::BracedExpression(e) => { flush(&mut run,&mut out)?; out.push(self.expr(e.expression)?); }
+                        }
+                    }
+                    flush(&mut run,&mut out)?;
+                    let parts = out;
+                    self.node(if shell { "Expr_ShellExec" } else { "Scalar_InterpolatedString" },span,json!({"parts":parts}))
+                }
+            },
+            Expression::AnonymousClass(c) => {
+                let class = self.node("Stmt_Class",span,json!({"name":null,"namespacedName":null,"flags":self.flags(&c.modifiers),"extends":c.extends.as_ref().and_then(|e|e.types.first()).map(|id|self.name(id,false)),"implements":c.implements.as_ref().map(|i|i.types.iter().map(|id|self.name(id,false)).collect::<Vec<_>>()).unwrap_or_default(),"stmts":self.members(&c.members)?,"attrGroups":self.attrs(&c.attribute_lists)?}));
+                self.node("Expr_New",span,json!({"class":class,"args":c.argument_list.as_ref().map(|a|self.partial_args(a)).transpose()?.unwrap_or_default()}))
+            },
             _ => return Err(format!("Unsupported native syntax: expression {expr}")),
         })
     }
@@ -264,19 +433,37 @@ impl Emitter<'_, '_> {
             Statement::Class(c) => self.comments(self.node("Stmt_Class",span,json!({"name":self.identifier(&c.name),"namespacedName":self.node("Name_FullyQualified",c.name.span,json!({"name":text(self.names.resolve(&c.name.span.start).unwrap_or(c.name.value))})),"flags":self.flags(&c.modifiers),"extends":c.extends.as_ref().and_then(|e|e.types.first()).map(|id|self.name(id,false)),"implements":c.implements.as_ref().map(|i|i.types.iter().map(|id|self.name(id,false)).collect::<Vec<_>>()).unwrap_or_default(),"stmts":self.members(&c.members)?,"attrGroups":self.attrs(&c.attribute_lists)?})),span.start.offset),
             Statement::Trait(t) => self.comments(self.node("Stmt_Trait",span,json!({"name":self.identifier(&t.name),"namespacedName":self.node("Name_FullyQualified",t.name.span,json!({"name":text(self.names.resolve(&t.name.span.start).unwrap_or(t.name.value))})),"stmts":self.members(&t.members)?,"attrGroups":self.attrs(&t.attribute_lists)?})),span.start.offset),
             Statement::Interface(i) => self.comments(self.node("Stmt_Interface",span,json!({"name":self.identifier(&i.name),"namespacedName":self.node("Name_FullyQualified",i.name.span,json!({"name":text(self.names.resolve(&i.name.span.start).unwrap_or(i.name.value))})),"extends":i.extends.as_ref().map(|e|e.types.iter().map(|id|self.name(id,false)).collect::<Vec<_>>()).unwrap_or_default(),"stmts":self.members(&i.members)?,"attrGroups":self.attrs(&i.attribute_lists)?})),span.start.offset),
-            Statement::Constant(c) => self.node("Stmt_Const",span,json!({"consts":c.items.iter().map(|item| Ok(self.node("Const",item.span(),json!({"name":self.identifier(&item.name),"namespacedName":self.node("Name_FullyQualified",item.name.span,json!({"name":text(self.names.resolve(&item.name.span.start).unwrap_or(item.name.value))})),"value":self.expr(item.value)?})))).collect::<Result<Vec<_>>>()?})),
+            Statement::Constant(c) => self.node("Stmt_Const",span,json!({"attrGroups":self.attrs(&c.attribute_lists)?,"consts":c.items.iter().map(|item| Ok(self.node("Const",item.span(),json!({"name":self.identifier(&item.name),"namespacedName":self.node("Name_FullyQualified",item.name.span,json!({"name":text(self.names.resolve(&item.name.span.start).unwrap_or(item.name.value))})),"value":self.expr(item.value)?})))).collect::<Result<Vec<_>>>()?})),
             Statement::Function(f) => self.comments(self.node("Stmt_Function",span,json!({"name":self.identifier(&f.name),"namespacedName":self.node("Name_FullyQualified",f.name.span,json!({"name":text(self.names.resolve(&f.name.span.start).unwrap_or(f.name.value))})),"params":self.params(&f.parameter_list)?,"stmts":self.statements(f.body.statements.as_slice())?,"byRef":f.ampersand.is_some(),"returnType":f.return_type_hint.as_ref().map(|h|self.hint(&h.hint)).transpose()?,"attrGroups":self.attrs(&f.attribute_lists)?})),span.start.offset),
             Statement::Expression(e) => self.node("Stmt_Expression",span,json!({"expr":self.expr(e.expression)?})),
             Statement::Return(r) => self.node("Stmt_Return",span,json!({"expr":r.value.map(|e|self.expr(e)).transpose()?})),
             Statement::If(i) => self.node("Stmt_If",span,json!({"cond":self.expr(i.condition)?,"stmts":self.statements(i.body.statements())?,"elseifs":i.body.else_if_clauses().into_iter().map(|(cond,stmts)|Ok(self.node("Stmt_ElseIf",cond.span(),json!({"cond":self.expr(cond)?,"stmts":self.statements(stmts)?})))).collect::<Result<Vec<_>>>()?,"else":i.body.else_statements().map(|stmts|Ok::<_,String>(self.node("Stmt_Else",span,json!({"stmts":self.statements(stmts)?})))).transpose()?})),
             Statement::Foreach(f) => {
                 let (target, by_ref) = match f.target.value() { Expression::UnaryPrefix(reference) if reference.operator.is_reference() => (reference.operand, true), target => (target,false) };
-                self.node("Stmt_Foreach",span,json!({"expr":self.expr(f.expression)?,"stmts":self.statements(f.body.statements())?,"valueVar":self.expr(target)?,"keyVar":f.target.key().map(|key|self.expr(key)).transpose()?,"byRef":by_ref}))
+                self.node("Stmt_Foreach",span,json!({"expr":self.expr(f.expression)?,"stmts":self.statements(f.body.statements())?,"valueVar":self.target(target)?,"keyVar":f.target.key().map(|key|self.expr(key)).transpose()?,"byRef":by_ref}))
             },
-            Statement::Try(t) => self.node("Stmt_TryCatch",span,json!({"stmts":self.statements(t.block.statements.as_slice())?,"catches":t.catch_clauses.iter().map(|c|Ok(self.node("Stmt_Catch",c.span(),json!({"types":[self.hint(&c.hint)?],"var":c.variable.as_ref().map(|v|self.node("Expr_Variable",v.span(),json!({"name":text(v.name).trim_start_matches('$')}))),"stmts":self.statements(c.block.statements.as_slice())?})))).collect::<Result<Vec<_>>>()?,"finally":t.finally_clause.as_ref().map(|f|Ok::<_,String>(self.node("Stmt_Finally",f.span(),json!({"stmts":self.statements(f.block.statements.as_slice())?})))).transpose()?})),
+            Statement::Try(t) => self.node("Stmt_TryCatch",span,json!({"stmts":self.statements(t.block.statements.as_slice())?,"catches":t.catch_clauses.iter().map(|c|Ok(self.node("Stmt_Catch",c.span(),json!({"types":self.hint_members(&c.hint,true)?,"var":c.variable.as_ref().map(|v|self.node("Expr_Variable",v.span(),json!({"name":text(v.name).trim_start_matches('$')}))),"stmts":self.statements(c.block.statements.as_slice())?})))).collect::<Result<Vec<_>>>()?,"finally":t.finally_clause.as_ref().map(|f|Ok::<_,String>(self.node("Stmt_Finally",f.span(),json!({"stmts":self.statements(f.block.statements.as_slice())?})))).transpose()?})),
             Statement::While(w) => self.node("Stmt_While",span,json!({"cond":self.expr(w.condition)?,"stmts":self.statements(w.body.statements())?})),
             Statement::DoWhile(w) => self.node("Stmt_Do",span,json!({"cond":self.expr(w.condition)?,"stmts":self.statements(std::slice::from_ref(w.statement))?})),
-            Statement::For(_) | Statement::Switch(_) | Statement::Echo(_) | Statement::Break(_) | Statement::Continue(_) => return Err(format!("Unsupported native syntax: statement {stmt}")),
+            Statement::Enum(e) => self.comments(self.node("Stmt_Enum",span,json!({"name":self.identifier(&e.name),"namespacedName":self.node("Name_FullyQualified",e.name.span,json!({"name":text(self.names.resolve(&e.name.span.start).unwrap_or(e.name.value))})),"scalarType":e.backing_type_hint.as_ref().map(|h|self.hint(&h.hint)).transpose()?,"implements":e.implements.as_ref().map(|i|i.types.iter().map(|id|self.name(id,false)).collect::<Vec<_>>()).unwrap_or_default(),"stmts":self.members(&e.members)?,"attrGroups":self.attrs(&e.attribute_lists)?})),span.start.offset),
+            Statement::For(f) => self.node("Stmt_For",span,json!({"init":self.exprs(f.initializations.iter())?,"cond":self.exprs(f.conditions.iter())?,"loop":self.exprs(f.increments.iter())?,"stmts":self.statements(f.body.statements())?})),
+            Statement::Switch(s) => {
+                let cases = match &s.body { SwitchBody::BraceDelimited(b) => &b.cases, SwitchBody::ColonDelimited(b) => &b.cases };
+                self.node("Stmt_Switch",span,json!({"cond":self.expr(s.expression)?,"cases":cases.iter().map(|case| Ok(match case {
+                    SwitchCase::Expression(c) => self.node("Stmt_Case",case.span(),json!({"cond":self.expr(c.expression)?,"stmts":self.statements(c.statements.as_slice())?})),
+                    SwitchCase::Default(c) => self.node("Stmt_Case",case.span(),json!({"cond":null,"stmts":self.statements(c.statements.as_slice())?})),
+                })).collect::<Result<Vec<_>>>()?}))
+            },
+            Statement::Break(b) => self.node("Stmt_Break",span,json!({"num":b.level.map(|e|self.expr(e)).transpose()?})),
+            Statement::Continue(c) => self.node("Stmt_Continue",span,json!({"num":c.level.map(|e|self.expr(e)).transpose()?})),
+            Statement::Echo(e) => self.node("Stmt_Echo",span,json!({"exprs":self.exprs(e.values.iter())?})),
+            Statement::EchoTag(e) => self.node("Stmt_Echo",span,json!({"exprs":self.exprs(e.values.iter())?})),
+            Statement::Global(g) => self.node("Stmt_Global",span,json!({"vars":g.variables.iter().map(|v|self.variable(v)).collect::<Result<Vec<_>>>()?})),
+            Statement::Static(s) => self.node("Stmt_Static",span,json!({"vars":s.items.iter().map(|item| { let (var, default) = match item { StaticItem::Abstract(i) => (&i.variable, Value::Null), StaticItem::Concrete(i) => (&i.variable, self.expr(i.value)?) }; Ok(self.node("StaticVar",item.span(),json!({"var":self.direct(var),"default":default}))) }).collect::<Result<Vec<_>>>()?})),
+            Statement::Unset(u) => self.node("Stmt_Unset",span,json!({"vars":self.exprs(u.values.iter())?})),
+            Statement::Goto(g) => self.node("Stmt_Goto",span,json!({"name":self.identifier(&g.label)})),
+            Statement::Label(l) => self.node("Stmt_Label",span,json!({"name":self.identifier(&l.name)})),
+            Statement::HaltCompiler(_) => self.node("Stmt_HaltCompiler",span,json!({"remaining":&self.source[span.end.offset as usize..]})),
             _ => return Err(format!("Unsupported native syntax: statement {stmt}")),
         };
         Ok(Some(value))
@@ -287,7 +474,7 @@ impl Emitter<'_, '_> {
             Ok(match member {
                 ClassLikeMember::Method(m) => self.comments(self.node("Stmt_ClassMethod",span,json!({"name":self.identifier(&m.name),"flags":self.flags(&m.modifiers),"params":self.params(&m.parameter_list)?,"stmts":match &m.body { MethodBody::Concrete(b) => Some(self.statements(b.statements.as_slice())?), _ => None },"byRef":m.ampersand.is_some(),"returnType":m.return_type_hint.as_ref().map(|h|self.hint(&h.hint)).transpose()?,"attrGroups":self.attrs(&m.attribute_lists)?})),span.start.offset),
                 ClassLikeMember::Property(Property::Plain(p)) => self.node("Stmt_Property",span,json!({"flags":self.flags(&p.modifiers),"type":p.hint.as_ref().map(|h|self.hint(h)).transpose()?,"attrGroups":self.attrs(&p.attribute_lists)?,"props":p.items.iter().map(|item| { let (var,default) = match item { PropertyItem::Abstract(p) => (&p.variable,Value::Null),PropertyItem::Concrete(p) => (&p.variable,self.expr(p.value)?) }; Ok(self.node("PropertyItem",item.span(),json!({"name":self.node("VarLikeIdentifier",var.span(),json!({"name":text(var.name).trim_start_matches('$')})),"default":default}))) }).collect::<Result<Vec<_>>>()?})),
-                ClassLikeMember::Constant(c) => self.node("Stmt_ClassConst",span,json!({"flags":self.flags(&c.modifiers),"consts":c.items.iter().map(|item| Ok(self.node("Const",item.span(),json!({"name":self.identifier(&item.name),"value":self.expr(item.value)?})))).collect::<Result<Vec<_>>>()?})),
+                ClassLikeMember::Constant(c) => self.node("Stmt_ClassConst",span,json!({"flags":self.flags(&c.modifiers),"type":c.hint.as_ref().map(|h|self.hint(h)).transpose()?,"attrGroups":self.attrs(&c.attribute_lists)?,"consts":c.items.iter().map(|item| Ok(self.node("Const",item.span(),json!({"name":self.identifier(&item.name),"value":self.expr(item.value)?})))).collect::<Result<Vec<_>>>()?})),
                 ClassLikeMember::TraitUse(t) => {
                     let traits=t.trait_names.iter().map(|id|self.name(id,false)).collect::<Vec<_>>();
                     let adaptations=match &t.specification {
@@ -302,6 +489,10 @@ impl Emitter<'_, '_> {
                         }).collect(),
                     };
                     self.node("Stmt_TraitUse",span,json!({"traits":traits,"adaptations":adaptations}))
+                },
+                ClassLikeMember::EnumCase(c) => {
+                    let (name, value) = match &c.item { EnumCaseItem::Unit(i) => (&i.name, Value::Null), EnumCaseItem::Backed(i) => (&i.name, self.expr(i.value)?) };
+                    self.node("Stmt_EnumCase",span,json!({"name":self.identifier(name),"expr":value,"attrGroups":self.attrs(&c.attribute_lists)?}))
                 },
                 _ => return Err(format!("Unsupported native syntax: class member {member}")),
             })
@@ -362,6 +553,65 @@ mod tests {
         assert_eq!(text.matches("\"nodeType\":\"Expr_Yield\"").count(), 3);
         assert!(parse("<?php class Hooked {public function __construct(public int $value { get => 1; }) {}}").is_err());
         assert!(parse("<?php class Hooked {public int $value { get => 1; }}").is_err());
+    }
+
+    #[test]
+    fn modern_and_legacy_constructs_are_emitted() {
+        let source = r#"<?php
+        namespace Example;
+        use Other\{First, Second as Alias};
+        enum Status: string implements \JsonSerializable { case On = 'on'; case Off = 'off';
+            public function jsonSerialize(): mixed { return match ($this) { self::On => 1, default => 0 }; } }
+        final class Consumer {
+            public function run(array $items, int $n): void {
+                for ($i = 0; $i < $n; ++$i) { if ($i % 2) { continue; } break; }
+                switch ($n) { case 1: echo "n=$n {$items[0]}"; break; default: print 'x'; }
+                try { First::go(); } catch (Alias | \RuntimeException $e) { unset($items[0]); }
+                [$a, [$b]] = $items; $n **= 2; $c = !isset($a) && empty($b) ? (int) @$a : ~$n;
+                $o = clone new class { }; static $s = 1; global $g;
+                if ($n < 0) { exit(1); }
+            }
+        }"#;
+        let encoded = serde_json::to_string(&parse(source).unwrap()).unwrap();
+        for node in [
+            "Stmt_Enum",
+            "Stmt_EnumCase",
+            "Expr_Match",
+            "MatchArm",
+            "Stmt_For",
+            "Stmt_Continue",
+            "Stmt_Break",
+            "Stmt_Switch",
+            "Stmt_Case",
+            "Stmt_Echo",
+            "Scalar_InterpolatedString",
+            "Expr_Print",
+            "Expr_Isset",
+            "Expr_Empty",
+            "Expr_Cast_Int",
+            "Expr_ErrorSuppress",
+            "Expr_BitwiseNot",
+            "Expr_AssignOp_Pow",
+            "Expr_List",
+            "Stmt_Unset",
+            "Expr_Clone",
+            "Stmt_Static",
+            "Stmt_Global",
+            "Expr_Exit",
+            "Expr_PreInc",
+        ] {
+            assert!(
+                encoded.contains(&format!("\"nodeType\":\"{node}\"")),
+                "missing {node}"
+            );
+        }
+        // Multi-catch is a flat list of names, as php-parser's NameResolver expects.
+        assert!(
+            encoded
+                .contains(r#""types":[{"name":"Other\\Second","nodeType":"Name_FullyQualified""#)
+        );
+        assert!(encoded.contains(r#""name":"RuntimeException","nodeType":"Name_FullyQualified""#));
+        assert!(!encoded.contains("UnionType"));
     }
 
     #[test]

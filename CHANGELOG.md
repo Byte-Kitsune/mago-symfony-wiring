@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1 — 2026-12-08
+
+- Shared engine 0.4.1 (assets from Architecture Graph v1.4.1): the native syntax frontend now emits enums, `match`, `for`/`switch`, `echo` and language constructs, casts, all operators, interpolated strings/heredocs, anonymous classes, list destructuring and more. Engine 0.4.0 rejected such files as "PHP parse failed".
+- Multi-catch no longer crashes php-parser's `NameResolver`; a source that is not valid UTF-8 is rejected for that file only instead of breaking the shared engine session.
+- Query budget: evaluate every `match` arm, count `echo` expressions, invalidate list-destructured variables and treat `exit` as a terminating branch.
+- Engine 0.4.1 installs into its own cache directory, so cached 0.4.0 binaries are replaced. Update all companion packages together (Architecture Graph 1.4.1, Doctrine Query Budget 1.2.1, Symfony Wiring 1.3.1).
+- Add `tests/native-ast-parity.php`, which compares the native AST with php-parser, to CI.
+
 ## 1.3.0 — 2026-11-09
 
 - Publish the 1.3.0-RC1 functionality as a stable release: sanitized compiled hook tags in container schema 3, exact hook method targets and registration uncertainty, and shared engine 0.4.0.

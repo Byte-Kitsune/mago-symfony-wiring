@@ -151,7 +151,12 @@ final class Engine
 
     private function exchange(array $request, ?\Closure $callback): array
     {
-        $bytes = json_encode($request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES) . "\n";
+        try {
+            $bytes = json_encode($request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES) . "\n";
+        } catch (\JsonException $error) {
+            // Nothing was written yet: reject this request (e.g. a non-UTF-8 source) without breaking the session.
+            throw new \PhpParser\Error('Native engine request cannot be encoded: ' . $error->getMessage());
+        }
         $offset = 0;
         while ($offset < strlen($bytes)) {
             $written = fwrite($this->pipes[0], substr($bytes, $offset));

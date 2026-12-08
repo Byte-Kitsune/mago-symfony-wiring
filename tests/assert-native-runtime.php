@@ -23,7 +23,8 @@ if (!is_string($binary) || $binary === '') throw new RuntimeException('The runti
 if (Runtime::executable() !== $binary) throw new RuntimeException('Explicit engine path was ignored.');
 Engine::stats();
 $parser = Parser::create();
-try { $parser->parse('<?php echo 1;'); throw new LogicException('Unsupported grammar must not select PHP.'); } catch (PhpParser\Error) {}
+try { $parser->parse('<?php final class Hooked { public int $value { get => 1; } }'); throw new LogicException('Unsupported grammar must not select PHP.'); } catch (PhpParser\Error) {}
+try { $parser->parse("<?php echo '\xE4';"); throw new LogicException('Non-UTF-8 source must be rejected.'); } catch (PhpParser\Error) {}
 if (Parser::$fallbackParses !== 0) throw new RuntimeException('Native syntax fell back to PHP.');
 $parser->parse('<?php final class RuntimeProbe {}');
 if (Parser::$nativeParses !== 1) throw new RuntimeException('Syntax error poisoned the native session.');
