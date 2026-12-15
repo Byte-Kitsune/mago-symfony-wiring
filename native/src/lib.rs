@@ -1,3 +1,5 @@
+#[macro_use]
+mod json_move;
 pub mod budget;
 pub mod cycles;
 pub mod graph;

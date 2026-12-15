@@ -32,13 +32,68 @@ struct Request {
     session: Option<String>,
     nodes: Option<Vec<Value>>,
     hook_contracts: Option<Vec<String>>,
+    sources: Option<Vec<SourceInput>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceInput {
+    file: String,
+    source: String,
+}
+
+const MAX_BATCH_SOURCES: usize = 512;
+
+/// Parse independent sources on all available cores; results keep the input order.
+type ParsedSource = Result<(Vec<Value>, Vec<(i64, i64)>), String>;
+
+fn parse_parallel(sources: &[SourceInput]) -> Vec<ParsedSource> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(sources.len().max(1));
+    let chunk = sources.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = sources
+            .chunks(chunk)
+            .map(|part| {
+                let worker = scope.spawn(move || {
+                    part.iter()
+                        .map(|input| {
+                            mago_extension_engine::syntax::parse(&input.source).map(|nodes| {
+                                let candidates =
+                                    mago_extension_engine::budget::type_candidates(&nodes);
+                                (nodes, candidates)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                (part.len(), worker)
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|(len, worker)| {
+                worker
+                    .join()
+                    .unwrap_or_else(|_| vec![Err("Native syntax worker failed.".into()); len])
+            })
+            .collect()
+    })
 }
 
 type ProjectSession = (
     mago_extension_engine::budget::Program,
     std::collections::BTreeMap<String, String>,
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, Option<String>>>,
+    // Expression metadata from the PHP host for this session's immutable analysis snapshot.
+    HashMap<(String, i64, i64), Value>,
+    // Estimates shared by all entrypoints of the session; cleared whenever the program changes.
+    mago_extension_engine::budget::Memo,
 );
+
+const MAX_METADATA_ENTRIES: usize = 1_000_000;
+const MAX_CALLBACK_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -85,13 +140,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             request.program.ok_or("Missing program")?,
                             request.bindings.unwrap_or_default(),
                             request.constructor_bindings.unwrap_or_default(),
+                            HashMap::new(),
+                            HashMap::new(),
                         ),
                     );
                     json!({"schema":"1","result":{}})
                 }
                 Ok(request) if request.op == "framework-hook-classes" => {
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, _, _) = sessions
+                    let (program, _, _, _, _) = sessions
                         .get(&session)
                         .ok_or("Missing native project session")?;
                     let contracts = request
@@ -106,9 +163,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let source = request.source.ok_or("Missing source")?;
                     let file = request.file.ok_or("Missing source location")?;
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, bindings, constructor_bindings) = sessions
+                    let (program, bindings, constructor_bindings, _, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing native project session")?;
+                    memo.clear();
                     match mago_extension_engine::syntax::parse(&source) {
                         Ok(nodes) => {
                             let metadata =
@@ -118,11 +176,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(error) => json!({"schema":"1","error":error}),
                     }
                 }
+                Ok(request) if request.op == "index-budget-sources" => {
+                    let sources = request.sources.ok_or("Missing sources")?;
+                    if sources.len() > MAX_BATCH_SOURCES {
+                        return Err("Native source batch limit exceeded".into());
+                    }
+                    let session = request.session.unwrap_or_else(|| "legacy".into());
+                    let (program, bindings, constructor_bindings, _, memo) = sessions
+                        .get_mut(&session)
+                        .ok_or("Missing native project session")?;
+                    memo.clear();
+                    let parsed = parse_parallel(&sources);
+                    let mut trees = Vec::with_capacity(parsed.len());
+                    let results: Vec<Value> = sources
+                        .iter()
+                        .zip(parsed)
+                        .map(|(input, parsed)| match parsed {
+                            Ok((nodes, candidates)) => {
+                                let metadata = program.index_nodes(
+                                    &nodes,
+                                    &input.file,
+                                    bindings,
+                                    constructor_bindings,
+                                    candidates,
+                                );
+                                trees.push(nodes);
+                                json!({"result": metadata})
+                            }
+                            Err(error) => json!({"error": error}),
+                        })
+                        .collect();
+                    // Releasing large syntax trees is pure work; keep it off the request path.
+                    std::thread::spawn(move || drop(trees));
+                    json!({"schema":"1","result":results})
+                }
                 Ok(request) if request.op == "index-budget-nodes" => {
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, bindings, constructors) = sessions
+                    let (program, bindings, constructors, _, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing project session")?;
+                    memo.clear();
                     let metadata = program.index_source(
                         request.nodes.ok_or("Missing node fallback")?,
                         request.file.as_deref().ok_or("Missing fallback location")?,
@@ -134,9 +227,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(request) if request.op.starts_with("add-budget-") => {
                     let models = request.models.ok_or("Missing model batch")?;
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, _, _) = sessions
+                    let (program, _, _, _, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing native project session")?;
+                    memo.clear();
                     let target = match request.op.as_str() {
                         "add-budget-methods" => &mut program.methods,
                         "add-budget-traits" => &mut program.trait_methods,
@@ -197,13 +291,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Ok(request) if request.op == "budget" => {
+                    let session = request.session.unwrap_or_else(|| "legacy".into());
+                    let (program, _, _, metadata, memo) = sessions
+                        .get_mut(&session)
+                        .ok_or("Missing native project session")?;
+                    let program = &*program;
                     let mut callback = |file: &str, node: &Value| -> Value {
                         let start = node["attributes"]["startFilePos"].as_i64().unwrap_or(-1);
                         let end = node["attributes"]["endFilePos"].as_i64().unwrap_or(-1);
                         if start < 0 || end < start {
                             return Value::Null;
                         }
-                        let query = json!({"schema":"1","callback":{"file":file,"start":start,"end":end+1}});
+                        let key = (file.to_owned(), start, end);
+                        if let Some(value) = metadata.get(&key) {
+                            return value.clone();
+                        }
+                        // The first query for a file also names every candidate expression of that
+                        // file, so the host answers them in one batch. (file, -1, -1) marks the file.
+                        let batch_marker = (file.to_owned(), -1, -1);
+                        let mut callback_query = json!({"file":file,"start":start,"end":end+1});
+                        if !metadata.contains_key(&batch_marker)
+                            && let Some(candidates) = program.type_candidates.get(file)
+                        {
+                            callback_query["prefetch"] = candidates
+                                .iter()
+                                .filter(|&&(s, e)| (s, e) != (start, end))
+                                .map(|&(s, e)| json!([s, e + 1]))
+                                .collect();
+                            metadata.insert(batch_marker, Value::Null);
+                        }
+                        let query = json!({"schema":"1","callback":callback_query});
                         if serde_json::to_writer(&mut output, &query).is_err()
                             || output.write_all(b"\n").is_err()
                             || output.flush().is_err()
@@ -213,26 +330,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut response = String::new();
                         if input
                             .by_ref()
-                            .take(64 * 1024)
+                            .take(MAX_CALLBACK_REPLY_BYTES)
                             .read_line(&mut response)
                             .is_err()
                         {
                             return Value::Null;
                         }
-                        serde_json::from_str::<Value>(&response)
+                        let Some(mut value) = serde_json::from_str::<Value>(&response)
                             .ok()
-                            .and_then(|reply| reply.get("callback_result").cloned())
-                            .unwrap_or(Value::Null)
+                            .and_then(|mut reply| {
+                                reply.get_mut("callback_result").map(Value::take)
+                            })
+                        else {
+                            return Value::Null;
+                        };
+                        if metadata.len() >= MAX_METADATA_ENTRIES {
+                            metadata.clear();
+                        }
+                        // Batched answers arrive as [start, exclusive end, object, scalar].
+                        if let Some(Value::Array(prefetched)) = value
+                            .as_object_mut()
+                            .and_then(|reply| reply.remove("prefetched"))
+                        {
+                            for entry in prefetched {
+                                if let (Some(s), Some(e)) = (entry[0].as_i64(), entry[1].as_i64())
+                                    && e > s
+                                {
+                                    metadata.insert(
+                                        (file.to_owned(), s, e - 1),
+                                        json!({"object":entry[2],"scalar":entry[3]}),
+                                    );
+                                }
+                            }
+                        }
+                        metadata.insert(key, value.clone());
+                        value
                     };
-                    let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, _, _) = sessions
-                        .get(&session)
-                        .ok_or("Missing native project session")?;
                     let mut evaluator = mago_extension_engine::budget::Evaluator::new(
                         program,
                         request.assume_scalar,
                         &mut callback,
-                    );
+                    )
+                    .with_memo(memo);
                     let estimate = if let Some(function) = request.function {
                         evaluator.function(&function, &[])
                     } else {

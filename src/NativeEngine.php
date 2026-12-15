@@ -92,6 +92,13 @@ final class Engine
         return self::$instance->request(['op' => 'index-budget-source', 'session' => $session, 'file' => $file, 'source' => $source]);
     }
 
+    /** @param list<array{file: string, source: string}> $sources @return list<array{result?: array, error?: string}> */
+    public static function indexBudgetSources(string $session, array $sources): array
+    {
+        self::$instance ??= new self();
+        return self::$instance->request(['op' => 'index-budget-sources', 'session' => $session, 'sources' => $sources]);
+    }
+
     public static function frameworkHookClasses(string $session, array $contracts): array
     {
         self::$instance ??= new self();

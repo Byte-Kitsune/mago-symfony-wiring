@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Native engine: build syntax trees by moving subtrees instead of re-serializing every nested node (about a third less engine work; emitted syntax trees are byte-identical), and add the shared engine's batched, parallel source indexing and query-budget optimizations used by Doctrine Query Budget.
+
 ## 1.3.1 — 2026-12-08
 
 - Shared engine 0.4.1 (assets from Architecture Graph v1.4.1): the native syntax frontend now emits enums, `match`, `for`/`switch`, `echo` and language constructs, casts, all operators, interpolated strings/heredocs, anonymous classes, list destructuring and more. Engine 0.4.0 rejected such files as "PHP parse failed".

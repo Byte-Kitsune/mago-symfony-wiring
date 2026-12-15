@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 type Env = BTreeMap<String, String>;
@@ -50,6 +50,11 @@ enum Callable {
         file: String,
     },
 }
+
+/// Context-free method and function estimates of one project session, shared by its entrypoints.
+/// The value holds the estimate and the work units its evaluation counted.
+pub type Memo = std::collections::HashMap<String, (Estimate, usize)>;
+const MAX_MEMO_ENTRIES: usize = 200_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Estimate {
@@ -132,6 +137,59 @@ pub struct Program {
     pub adapted_traits: BTreeMap<String, bool>,
     #[serde(default)]
     pub ambiguous_functions: BTreeMap<String, bool>,
+    /// Case-insensitive lookup indexes, built on first use and reset whenever sources are indexed.
+    #[serde(skip)]
+    parent_index: std::cell::OnceCell<std::collections::HashMap<String, String>>,
+    #[serde(skip)]
+    interface_index: std::cell::OnceCell<std::collections::HashMap<String, Vec<String>>>,
+    /// Per source file, the spans (start, inclusive end) of expressions whose host type the
+    /// evaluator may request, so the host can answer them in one batch.
+    #[serde(skip)]
+    pub type_candidates: BTreeMap<String, Vec<(i64, i64)>>,
+}
+
+/// Expression kinds whose object type the evaluator may ask the host for.
+const TYPE_CANDIDATE_KINDS: [&str; 3] = ["Expr_FuncCall", "Expr_ArrowFunction", "Expr_Closure"];
+const MAX_TYPE_CANDIDATES_PER_FILE: usize = 4096;
+
+/// Spans of one file's expressions whose host type the evaluator may request.
+pub fn type_candidates(nodes: &[Value]) -> Vec<(i64, i64)> {
+    let mut candidates = Vec::new();
+    for node in nodes {
+        collect_type_candidates(node, &mut candidates);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.truncate(MAX_TYPE_CANDIDATES_PER_FILE);
+    candidates
+}
+
+fn collect_type_candidates(node: &Value, result: &mut Vec<(i64, i64)>) {
+    match node {
+        Value::Array(items) => {
+            for item in items {
+                collect_type_candidates(item, result);
+            }
+        }
+        Value::Object(fields) => {
+            if TYPE_CANDIDATE_KINDS.contains(&kind(node))
+                && let (Some(start), Some(end)) = (
+                    node["attributes"]["startFilePos"].as_i64(),
+                    node["attributes"]["endFilePos"].as_i64(),
+                )
+                && start >= 0
+                && end >= start
+            {
+                result.push((start, end));
+            }
+            for (key, value) in fields {
+                if key != "attributes" {
+                    collect_type_candidates(value, result);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn kind(node: &Value) -> &str {
@@ -155,6 +213,27 @@ fn name(node: &Value) -> String {
 }
 fn is_name(node: &Value) -> bool {
     kind(node).starts_with("Name")
+}
+/// Expressions whose value is never an object, so asking the host for an object type is pointless.
+fn never_object(node: &Value) -> bool {
+    let node_kind = kind(node);
+    node_kind.starts_with("Scalar_")
+        || matches!(
+            node_kind,
+            "Expr_Array"
+                | "Expr_BinaryOp_Concat"
+                | "Expr_Cast_Int"
+                | "Expr_Cast_Double"
+                | "Expr_Cast_String"
+                | "Expr_Cast_Bool"
+                | "Expr_Cast_Array"
+                | "Expr_Isset"
+                | "Expr_Empty"
+                | "Expr_BooleanNot"
+        )
+        || node_kind == "Expr_ConstFetch"
+            && ["null", "true", "false"]
+                .contains(&name(&node["name"]).to_ascii_lowercase().as_str())
 }
 fn first_class_callable(node: &Value) -> bool {
     let arguments = array(&node["args"]);
@@ -231,10 +310,31 @@ impl Program {
             .collect()
     }
     fn parent(&self, class: &str) -> Option<&String> {
-        self.parents
-            .iter()
-            .find(|(owner, _)| owner.eq_ignore_ascii_case(class))
-            .map(|(_, parent)| parent)
+        // The first declaration in key order wins, as with a case-insensitive scan of `parents`.
+        self.parent_index
+            .get_or_init(|| {
+                let mut index = std::collections::HashMap::with_capacity(self.parents.len());
+                for (owner, parent) in &self.parents {
+                    index
+                        .entry(owner.to_ascii_lowercase())
+                        .or_insert_with(|| parent.clone());
+                }
+                index
+            })
+            .get(&class.to_ascii_lowercase())
+    }
+    fn interfaces_of(&self, class: &str) -> Option<&Vec<String>> {
+        self.interface_index
+            .get_or_init(|| {
+                let mut index = std::collections::HashMap::with_capacity(self.interfaces.len());
+                for (owner, interfaces) in &self.interfaces {
+                    index
+                        .entry(owner.to_ascii_lowercase())
+                        .or_insert_with(|| interfaces.clone());
+                }
+                index
+            })
+            .get(&class.to_ascii_lowercase())
     }
     fn api_type(&self, class: &str) -> Option<String> {
         let known = [
@@ -269,11 +369,7 @@ impl Program {
             if let Some(parent) = self.parent(&next) {
                 queue.push(parent.clone());
             }
-            if let Some((_, interfaces)) = self
-                .interfaces
-                .iter()
-                .find(|(owner, _)| owner.eq_ignore_ascii_case(&next))
-            {
+            if let Some(interfaces) = self.interfaces_of(&next) {
                 queue.extend(interfaces.iter().cloned());
             }
         }
@@ -358,6 +454,9 @@ pub struct Evaluator<'a, F: FnMut(&str, &Value) -> Value> {
     callback: F,
     consume_generator: bool,
     consumed: Vec<std::sync::Arc<Deferred>>,
+    memo: Option<&'a mut Memo>,
+    /// Set when a result depended on the caller's context (call stack, depth or work limits).
+    context_sensitive: bool,
 }
 impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
     pub fn new(program: &'a Program, assume_scalar: bool, callback: F) -> Self {
@@ -371,7 +470,64 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             callback,
             consume_generator: false,
             consumed: Vec::new(),
+            memo: None,
+            context_sensitive: false,
         }
+    }
+    /// Reuse estimates across entrypoints of the same immutable project session.
+    pub fn with_memo(mut self, memo: &'a mut Memo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+    /// A memo key exists only for calls whose result is fully determined by the callee and plain argument facts.
+    fn memo_key(&self, target: &str, arguments: &[Bound]) -> Option<String> {
+        if self.memo.is_none() || self.bound_depth != 0 || self.consume_generator {
+            return None;
+        }
+        let mut key = format!("{}\0{target}", u8::from(self.assume_scalar));
+        for argument in arguments {
+            if argument.callable.is_some()
+                || argument.element.is_some()
+                || argument.members.is_some()
+                || argument.deferred.is_some()
+                || argument.reflection.is_some()
+                || argument.properties.is_some()
+            {
+                return None;
+            }
+            key.push_str(&format!(
+                "\0{:?}|{:?}|{:?}|{}",
+                argument.argument_name, argument.object, argument.count, argument.scalar
+            ));
+        }
+        Some(key)
+    }
+    fn memoized(
+        &mut self,
+        key: Option<String>,
+        evaluate: impl FnOnce(&mut Self) -> Estimate,
+    ) -> Estimate {
+        let Some(key) = key else {
+            return evaluate(self);
+        };
+        if let Some((estimate, visits)) = self.memo.as_ref().and_then(|memo| memo.get(&key))
+            && self.visits + visits <= 25_000
+        {
+            self.visits += visits;
+            return estimate.clone();
+        }
+        let outer = std::mem::replace(&mut self.context_sensitive, false);
+        let before = self.visits;
+        let estimate = evaluate(self);
+        let sensitive = self.context_sensitive;
+        self.context_sensitive = outer || sensitive;
+        if !sensitive && let Some(memo) = self.memo.as_deref_mut() {
+            if memo.len() >= MAX_MEMO_ENTRIES {
+                memo.clear();
+            }
+            memo.insert(key, (estimate.clone(), self.visits - before));
+        }
+        estimate
     }
     pub fn method(&mut self, class: &str, method: &str, stack: &[String]) -> Estimate {
         self.method_bound(class, method, stack, &[])
@@ -383,8 +539,21 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         stack: &[String],
         arguments: &[Bound],
     ) -> Estimate {
+        let key = self.memo_key(&method_key(class, method), arguments);
+        self.memoized(key, |this| {
+            this.method_bound_uncached(class, method, stack, arguments)
+        })
+    }
+    fn method_bound_uncached(
+        &mut self,
+        class: &str,
+        method: &str,
+        stack: &[String],
+        arguments: &[Bound],
+    ) -> Estimate {
         self.visits += 1;
         if self.visits > 25_000 {
+            self.context_sensitive = true;
             return Estimate::unknown("analysis work limit".into());
         }
         let key = method_key(class, method);
@@ -396,6 +565,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             return Estimate::unknown(format!("unresolved abstract method {class}::{method}"));
         }
         if stack.contains(&key) {
+            self.context_sensitive = true;
             if self.uncertain_callback > 0 {
                 return Estimate::unknown(format!(
                     "callback recursion has unknown invocation bound: {key}"
@@ -416,6 +586,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             };
         }
         if stack.len() >= 48 {
+            self.context_sensitive = true;
             return Estimate::unknown("call depth limit".into());
         }
         let mut next = stack.to_vec();
@@ -457,8 +628,23 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         stack: &[String],
         arguments: &[Bound],
     ) -> Estimate {
+        let key = self.memo_key(
+            &format!("function:{}", function_name.to_ascii_lowercase()),
+            arguments,
+        );
+        self.memoized(key, |this| {
+            this.function_bound_uncached(function_name, stack, arguments)
+        })
+    }
+    fn function_bound_uncached(
+        &mut self,
+        function_name: &str,
+        stack: &[String],
+        arguments: &[Bound],
+    ) -> Estimate {
         self.visits += 1;
         if self.visits > 25_000 {
+            self.context_sensitive = true;
             return Estimate::unknown("analysis work limit".into());
         }
         let program = self.program;
@@ -467,6 +653,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         };
         let key = format!("function:{}", string(&model["name"]).to_ascii_lowercase());
         if stack.contains(&key) {
+            self.context_sensitive = true;
             if self.uncertain_callback > 0 {
                 return Estimate::unknown(format!(
                     "callback recursion has unknown invocation bound: {key}"
@@ -487,6 +674,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             };
         }
         if stack.len() >= 48 {
+            self.context_sensitive = true;
             return Estimate::unknown("call depth limit".into());
         }
         let mut next = stack.to_vec();
@@ -532,6 +720,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         for stmt in statements {
             self.visits += 1;
             if self.visits > 25_000 {
+                self.context_sensitive = true;
                 return sum.plus(Estimate::unknown("analysis work limit".into()));
             }
             match kind(stmt) {
@@ -698,7 +887,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             };
             values.push(value);
             if let Some(model) = &model {
-                let parameters = array(&model["params"]);
+                let parameters = array(model);
                 let parameter = arg["name"]["name"]
                     .as_str()
                     .and_then(|name| {
@@ -720,6 +909,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         }
         (sum, values)
     }
+    /// The parameter list of the called function, method or closure.
     fn argument_model(
         &mut self,
         node: &Value,
@@ -764,13 +954,13 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             Some(Callable::Method(owner, method)) => self
                 .program
                 .method(&owner, &method)
-                .map(|model| model.node.clone()),
+                .map(|model| model.node["params"].clone()),
             Some(Callable::Function(name)) => self
                 .program
                 .functions
                 .get(&name.to_ascii_lowercase())
-                .map(|model| model["node"].clone()),
-            Some(Callable::Closure { node, .. }) => Some(node),
+                .map(|model| model["node"]["params"].clone()),
+            Some(Callable::Closure { node, .. }) => Some(node["params"].clone()),
             None => None,
         }
     }
@@ -784,6 +974,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
     ) -> Estimate {
         self.visits += 1;
         if self.visits > 25_000 {
+            self.context_sensitive = true;
             return Estimate::unknown("analysis work limit".into());
         }
         match kind(expr) {
@@ -1157,6 +1348,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
     }
     fn bound(&mut self, node: &Value, class: &str, file: &str, env: &Scope) -> Bound {
         if self.bound_depth >= 48 {
+            self.context_sensitive = true;
             return Bound::default();
         }
         self.bound_depth += 1;
@@ -2333,6 +2525,9 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                 }
             }
         }
+        if never_object(expr) {
+            return None;
+        }
         let metadata = self.metadata(file, expr);
         if let Some(object) = metadata["object"].as_str() {
             return Some(object.into());
@@ -2724,13 +2919,13 @@ fn normalize_callback_arguments(node: &Value, builtin: &str) -> Value {
             .and_then(|name| names.iter().position(|expected| *expected == name))
             .unwrap_or(index);
         while ordered.len() <= position {
-            ordered.push(json!({"nodeType":"Arg","value":null}));
+            ordered.push(json_move!({"nodeType":"Arg","value":null}));
         }
         ordered[position] = arg.clone();
         ordered[position]["name"] = Value::Null;
     }
     let mut result = node.clone();
-    result["args"] = json!(ordered);
+    result["args"] = json_move!(ordered);
     result
 }
 
@@ -2939,6 +3134,21 @@ impl Program {
         bindings: &Env,
         constructor_bindings: &BTreeMap<String, BTreeMap<String, Option<String>>>,
     ) -> Vec<Value> {
+        let candidates = type_candidates(&nodes);
+        self.index_nodes(&nodes, file, bindings, constructor_bindings, candidates)
+    }
+    /// Index one parsed file; `candidates` comes from [`type_candidates`], which callers
+    /// may compute in parallel with parsing.
+    pub fn index_nodes(
+        &mut self,
+        nodes: &[Value],
+        file: &str,
+        bindings: &Env,
+        constructor_bindings: &BTreeMap<String, BTreeMap<String, Option<String>>>,
+        candidates: Vec<(i64, i64)>,
+    ) -> Vec<Value> {
+        self.parent_index.take();
+        self.interface_index.take();
         fn functions(program: &mut Program, nodes: &[Value], file: &str) {
             for node in nodes {
                 if kind(node) == "Stmt_Namespace" {
@@ -2947,7 +3157,7 @@ impl Program {
                     for constant in array(&node["consts"]) {
                         program.constants.insert(
                             name(&constant["namespacedName"]),
-                            json!({"node":constant["value"],"class":"","file":file}),
+                            json_move!({"node":constant["value"].clone(),"class":"","file":file}),
                         );
                     }
                 } else if kind(node) == "Stmt_Function" {
@@ -2959,9 +3169,10 @@ impl Program {
                         program.functions.remove(&key);
                         program.ambiguous_functions.insert(key, true);
                     } else {
-                        program
-                            .functions
-                            .insert(key, json!({"node":node,"name":fqn,"file":file}));
+                        program.functions.insert(
+                            key,
+                            json_move!({"node":node.clone(),"name":fqn,"file":file}),
+                        );
                     }
                 }
             }
@@ -2986,9 +3197,10 @@ impl Program {
                 _ => {}
             }
         }
-        functions(self, &nodes, file);
+        functions(self, nodes, file);
+        self.type_candidates.insert(file.to_owned(), candidates);
         let mut declarations = Vec::new();
-        for node in &nodes {
+        for node in nodes {
             classes(node, &mut declarations);
         }
         let mut metadata = Vec::new();
@@ -3023,21 +3235,22 @@ impl Program {
                         if !string(&member["name"]["name"])
                             .eq_ignore_ascii_case("getSubscribedEvents")
                         {
-                            method["stmts"] = json!([]);
+                            method["stmts"] = json_move!([]);
                         } else {
                             method["stmts"] = member["stmts"].clone();
                         }
                         method
                     })
                     .collect::<Vec<_>>();
-                compact["stmts"] = json!(methods);
+                compact["stmts"] = json_move!(methods);
                 let key = class.to_ascii_lowercase();
                 match self.framework_classes.entry(key) {
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut()["duplicate"] = json!(true);
+                        entry.get_mut()["duplicate"] = json_move!(true);
                     }
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(json!({"name":class,"file":file,"node":compact}));
+                        entry
+                            .insert(json_move!({"name":class.as_str(),"file":file,"node":compact}));
                     }
                 }
             }
@@ -3073,7 +3286,7 @@ impl Program {
                                 class.to_ascii_lowercase(),
                                 string(&constant["name"]["name"])
                             ),
-                            json!({"node":constant["value"],"class":class,"file":file}),
+                            json_move!({"node":constant["value"].clone(),"class":class.as_str(),"file":file}),
                         );
                     }
                 }
@@ -3109,13 +3322,13 @@ impl Program {
                 }
                 let method_name = string(&method["name"]["name"]);
                 let key = method_key(&class, method_name);
-                let model = json!({"node":method,"class":class,"file":file});
+                let model = json_move!({"node":method.clone(),"class":class.as_str(),"file":file});
                 if is_trait {
                     self.trait_methods.insert(key, model);
                     continue;
                 }
                 self.methods.insert(key.clone(), model);
-                metadata.push(json!({"key":key,"class":class,"file":file,"name":method_name,"flags":method["flags"],"name_attributes":method["name"]["attributes"],"method_attributes":method["attributes"],"abstract":method["stmts"].is_null()}));
+                metadata.push(json_move!({"key":key.as_str(),"class":class.as_str(),"file":file,"name":method_name,"flags":method["flags"].clone(),"name_attributes":method["name"]["attributes"].clone(),"method_attributes":method["attributes"].clone(),"abstract":method["stmts"].is_null()}));
                 if !method_name.eq_ignore_ascii_case("__construct") {
                     continue;
                 }
@@ -3232,6 +3445,121 @@ mod tests {
                 assert!(array(&method["stmts"]).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn literal_values_never_query_host_types() {
+        let source = r#"<?php
+        namespace Sample;
+        final class Target { public function take(mixed ...$values): void {} }
+        final class Entry {
+            public function __construct(private readonly Target $target) {}
+            public function run(): void {
+                $this->target->take(1, 2.5, 'a', "b", [1, 2], true, null, (int) '3', 'a' . 'b', !false, __LINE__);
+            }
+            private function x(): string { return 'x'; }
+        }
+        "#;
+        let mut program = Program::default();
+        program.index_source(
+            crate::syntax::parse(source).unwrap(),
+            "Sample.php",
+            &Env::new(),
+            &BTreeMap::new(),
+        );
+        let mut queried = Vec::new();
+        let result = Evaluator::new(&program, false, |_, node: &Value| {
+            queried.push(kind(node).to_owned());
+            Value::Null
+        })
+        .method("Sample\\Entry", "run", &[]);
+        assert_eq!((result.lower, result.upper), (0, Some(0)), "{result:?}");
+        assert!(
+            queried
+                .iter()
+                .all(|k| !never_object(&serde_json::json!({"nodeType": k, "name": {"name": "x"}}))),
+            "{queried:?}"
+        );
+        assert!(
+            !queried
+                .iter()
+                .any(|k| k.starts_with("Scalar_") || k == "Expr_Array"),
+            "{queried:?}"
+        );
+    }
+
+    #[test]
+    fn shared_memo_matches_fresh_evaluation_and_skips_context_sensitive_results() {
+        let source = r#"<?php
+        namespace Sample;
+        use Doctrine\DBAL\Connection;
+        final class Repository {
+            public function __construct(private readonly Connection $db) {}
+            public function load(int $id): void { $this->db->executeQuery('SELECT 1'); }
+        }
+        final class Shared {
+            public function __construct(private readonly Repository $repository) {}
+            public function run(): void { $this->repository->load(1); $this->repository->load(2); }
+            public function each(array $ids): void { foreach ($ids as $id) { $this->repository->load($id); } }
+        }
+        final class First {
+            public function __construct(private readonly Shared $shared) {}
+            public function index(): void { $this->shared->run(); $this->shared->each([1, 2, 3]); }
+        }
+        final class Second {
+            public function __construct(private readonly Shared $shared) {}
+            public function index(): void { $this->shared->run(); }
+        }
+        final class Ping {
+            public function __construct(private readonly Pong $pong) {}
+            public function a(): void { $this->pong->b(); }
+        }
+        final class Pong {
+            public function __construct(private readonly Ping $ping) {}
+            public function b(): void { $this->ping->a(); }
+        }
+        "#;
+        let mut program = Program::default();
+        program.index_source(
+            crate::syntax::parse(source).unwrap(),
+            "Sample.php",
+            &Env::new(),
+            &BTreeMap::new(),
+        );
+        let entrypoints = [
+            ("Sample\\First", "index"),
+            ("Sample\\Second", "index"),
+            ("Sample\\Ping", "a"),
+            ("Sample\\Pong", "b"),
+            ("Sample\\Shared", "run"),
+        ];
+        let mut memo = Memo::new();
+        for (class, method) in entrypoints {
+            let fresh =
+                Evaluator::new(&program, false, |_, _| Value::Null).method(class, method, &[]);
+            let shared = Evaluator::new(&program, false, |_, _| Value::Null)
+                .with_memo(&mut memo)
+                .method(class, method, &[]);
+            assert_eq!(
+                serde_json::to_value(&fresh).unwrap(),
+                serde_json::to_value(&shared).unwrap(),
+                "{class}::{method}"
+            );
+        }
+        assert!(
+            memo.contains_key("0\0sample\\shared::run"),
+            "{:?}",
+            memo.keys().collect::<Vec<_>>()
+        );
+        // Recursive paths depend on the caller's stack and must be evaluated again.
+        assert!(
+            memo.keys()
+                .all(|key| !key.contains("ping::a") && !key.contains("pong::b"))
+        );
+        let second = Evaluator::new(&program, false, |_, _| Value::Null)
+            .with_memo(&mut memo)
+            .method("Sample\\Second", "index", &[]);
+        assert_eq!((second.lower, second.upper), (2, Some(2)));
     }
 
     #[test]
