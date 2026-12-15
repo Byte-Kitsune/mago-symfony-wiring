@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native engine: buffer responses instead of writing them through the 1 KiB line buffer, and stop deep-copying results into the response envelope (syntax trees reach PHP about three times faster). Building PHP syntax nodes from the engine is about three times faster (per-class prototypes are cloned instead of reflected per node).
 - Native engine: build syntax trees by moving subtrees instead of re-serializing every nested node (about a third less engine work; emitted syntax trees are byte-identical), and add the shared engine's batched, parallel source indexing and query-budget optimizations used by Doctrine Query Budget.
 
 ## 1.3.1 — 2026-12-08

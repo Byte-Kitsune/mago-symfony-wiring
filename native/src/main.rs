@@ -108,7 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let stdout = io::stdout();
-    let mut output = stdout.lock();
+    // Responses are flushed explicitly; the default line buffer would split them into 1 KiB writes.
+    let mut output = io::BufWriter::with_capacity(1 << 20, stdout.lock());
     loop {
         let mut line = String::new();
         let count = input.by_ref().take(64 * 1024 * 1024).read_line(&mut line)?;
@@ -125,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(request) if request.op == "ast" => {
                     let source = request.source.ok_or("Missing AST source")?;
                     match mago_extension_engine::syntax::parse(&source) {
-                        Ok(nodes) => json!({"schema":"1","result":nodes}),
+                        Ok(nodes) => envelope(Value::from(nodes)),
                         Err(error) => json!({"schema":"1","error":error}),
                     }
                 }
@@ -171,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(nodes) => {
                             let metadata =
                                 program.index_source(nodes, &file, bindings, constructor_bindings);
-                            json!({"schema":"1","result":metadata})
+                            envelope(Value::from(metadata))
                         }
                         Err(error) => json!({"schema":"1","error":error}),
                     }
@@ -208,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect();
                     // Releasing large syntax trees is pure work; keep it off the request path.
                     std::thread::spawn(move || drop(trees));
-                    json!({"schema":"1","result":results})
+                    envelope(Value::from(results))
                 }
                 Ok(request) if request.op == "index-budget-nodes" => {
                     let session = request.session.unwrap_or_else(|| "legacy".into());
@@ -222,7 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bindings,
                         constructors,
                     );
-                    json!({"schema":"1","result":metadata})
+                    envelope(Value::from(metadata))
                 }
                 Ok(request) if request.op.starts_with("add-budget-") => {
                     let models = request.models.ok_or("Missing model batch")?;
@@ -268,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 match mago_extension_engine::syntax::parse(
                                     response["source"].as_str().ok_or("Missing nested source")?,
                                 ) {
-                                    Ok(nodes) => json!({"schema":"1","result":nodes}),
+                                    Ok(nodes) => envelope(Value::from(nodes)),
                                     Err(error) => json!({"schema":"1","error":error}),
                                 }
                             } else {
@@ -419,7 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         cache.insert(key, (value.clone(), size));
                                         bytes += size;
                                     }
-                                    json!({"schema":"1","result":value})
+                                    envelope(value)
                                 }
                                 Err(error) => json!({"schema":"1","error":error}),
                             }
@@ -436,4 +437,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output.flush()?;
     }
     Ok(())
+}
+
+/// Wraps a result without the deep copy `json!` makes of embedded values.
+fn envelope(result: Value) -> Value {
+    let mut object = serde_json::Map::with_capacity(2);
+    object.insert("schema".into(), Value::from("1"));
+    object.insert("result".into(), result);
+    Value::Object(object)
 }
