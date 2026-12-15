@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.3.2 — 2026-12-15
 
+- Shared engine 0.4.2 (assets from Architecture Graph v1.4.5). It installs into its own cache directory, so cached 0.4.1 binaries are replaced; update all companion packages together (Architecture Graph 1.4.5, Doctrine Query Budget 1.2.2, Symfony Wiring 1.3.2).
 - Native engine: buffer responses instead of writing them through the 1 KiB line buffer, and stop deep-copying results into the response envelope (syntax trees reach PHP about three times faster). Building PHP syntax nodes from the engine is about three times faster (per-class prototypes are cloned instead of reflected per node).
 - Native engine: build syntax trees by moving subtrees instead of re-serializing every nested node (about a third less engine work; emitted syntax trees are byte-identical), and add the shared engine's batched, parallel source indexing and query-budget optimizations used by Doctrine Query Budget.
 
