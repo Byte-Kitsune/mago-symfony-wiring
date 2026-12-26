@@ -194,7 +194,16 @@ impl Emitter<'_, '_> {
                     PartialArgument::VariadicPlaceholder(_) => {
                         return Ok(self.node("VariadicPlaceholder", arg.span(), json_move!({})));
                     }
-                    _ => return Err("Unsupported native syntax: partial placeholder".into()),
+                    PartialArgument::Placeholder(_) => {
+                        return Ok(self.node("ArgPlaceholder", arg.span(), json_move!({"name":Value::Null})));
+                    }
+                    PartialArgument::NamedPlaceholder(a) => {
+                        return Ok(self.node(
+                            "ArgPlaceholder",
+                            arg.span(),
+                            json_move!({"name":self.identifier(&a.name)}),
+                        ));
+                    }
                 };
                 Ok(self.node(
                     "Arg",

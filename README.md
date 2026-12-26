@@ -3,20 +3,20 @@
 [![Tests](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/check.yml)
 [![Security Check](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/security.yml)
 
-Dev-container evidence for Symfony service wiring in [Mago](https://mago.carthage.software/1.50.0/en/). This **Analyzer** plugin checks constructor `#[Target]` bindings and adds proven autowiring references to Mago's symbol graph. The analyzer reads a sanitized reference; it never boots Symfony or executes application PHP.
+Dev-container evidence for Symfony service wiring in [Mago](https://mago.carthage.software/1.71.0/en/). This **Analyzer** plugin checks constructor `#[Target]` bindings and adds proven autowiring references to Mago's symbol graph. The analyzer reads a sanitized reference; it never boots Symfony or executes application PHP.
 
 Start with the [small runnable example](examples/README.md) to see why a dev service override and a named `#[Target]` need explicit wiring evidence.
 
 ## Install and run
 
-The Composer requirement `^1.50` permits later Mago 1.x releases and excludes 2.x.
-Mago 1.50 remains the tested API floor; older releases are not covered.
+The Composer requirement `^1.70` permits later Mago 1.x releases and excludes 2.x.
+Mago 1.70 is the tested API floor; older releases are not covered.
 CI checks this floor and the latest compatible 1.x release.
 
-Requires PHP 8.2+ and Mago >=1.50.0,<2.0.0. Pin the release in your project:
+Requires PHP 8.2+ and Mago >=1.70.0,<2.0.0. Pin the release in your project:
 
 ```sh
-composer require --dev "carthage-software/mago:^1.50" byte-kitsune/mago-symfony-wiring:1.1.2
+composer require --dev "carthage-software/mago:^1.70" byte-kitsune/mago-symfony-wiring:1.4.0-RC1
 ```
 
 Add an extension host to `mago.toml`:
@@ -61,6 +61,10 @@ require $root . '/vendor/autoload.php';
 The exporter accepts up to 64 MiB per raw debug view, and the sanitized reference must be at most 64 MiB, including its trailing newline. The loader accepts the same limit; the 100,000 service/alias and 128 constructor-argument bounds still apply.
 
 Run `vendor/bin/mago analyze`. A missing, linked, oversized, malformed or non-dev reference fails the worker. A target absent from the compiled reference remains unresolved; the plugin does not invent a class. In CI, export from the exact checkout in a trusted setup stage and pass the immutable reference to analysis. Do not boot an untrusted PR checkout inside the analysis worker.
+
+## Setter injection with `#[Required]`
+
+With `check-property-initialization = true`, Mago reports typed properties that no constructor sets. The plugin tells Mago that methods with `Symfony\Contracts\Service\Attribute\Required` run right after construction, so their properties count as initialized. Setters without the attribute stay reported.
 
 ## Optional source-only configuration
 
@@ -130,6 +134,15 @@ The command never starts Symfony itself. It checks that every service ID and ali
 
 This proves parity only for **selected service IDs** and the exact inputs used for that comparison. Symfony's JSON does not attest its environment or Git revision, so the trusted caller must run the command as shown against the intended dev checkout. The result does not prove that every Symfony service was selected or that runtime objects behave identically. Imports, compiler passes, environment-sensitive code, and other dynamic wiring remain outside the static parser; a mismatch exposes one of those differences instead of silently claiming parity. The Mago worker continues to parse source without booting the application.
 
+## Use it in the editor
+
+`mago language-server` (experimental since Mago 1.70) runs this extension on every edit. The worker reads its configuration once, so list those files in `mago.toml`; Mago then reloads the project when they change:
+
+```toml
+[language-server]
+restart-on = [".mago", "config", "var/container-reference.json"]
+```
+
 ## Develop
 
 ```sh
@@ -170,6 +183,13 @@ The companion registers its own enabled error rule, `byte-kitsune/symfony-wiring
 PHP covers assignments, array keys, property assignments/defaults, constant definitions, parameter defaults, and named arguments. Names are normalized from camelCase to snake_case and match whole sensitive keys or underscore-separated suffixes: `dbPassword` and `api_token` match, `bypass` and general `key` metadata do not. Non-empty string/numeric literals and statically concatenated strings are checked. Empty/whitespace values and non-literal expressions (including Symfony `env()` helpers) are outside literal detection. Arbitrary dynamic helpers are not asserted safe.
 
 Only an entire Symfony placeholder is permitted, including `%env(resolve:APP_PASSWORD)%`, `%env(default::APP_PASSWORD)%`, `%env(default:app.secret:APP_PASSWORD)%`, and `%env(enum:App\Enum\Kind:ENV)%`. Prefixes, suffixes, malformed placeholders and missing variable names remain findings. Processor names/arguments are checked syntactically; existence/runtime validity of custom processors is not proven. Diagnostics never include the credential value.
+
+Mago configures the rule itself in `mago.toml`. Use this instead of `excludePaths` when only the lint rule is concerned; `excludePaths` still applies to the YAML/PHP inspection below:
+
+```toml
+[linter.rules]
+"byte-kitsune/symfony-wiring/no-hardcoded-secret" = { level = "warning", exclude = ["tests/fixtures/"] }
+```
 
 ### Explicit source inspection API
 
@@ -216,4 +236,4 @@ recursion investigation.
 
 ## Framework callbacks
 
-Preserve sanitized compiled hook tags in optional container schema 3, retain schema 2 compatibility, and expose exact hook method targets plus registration uncertainty. The source-snapshot API is `inspectFrameworkHooks($analysis)`. Hook declarations do not prove request activation. All engine-0.4.2 companion packages must be updated together. See [callback coverage](https://github.com/Byte-Kitsune/mago-doctrine-query-budget/blob/main/CALLBACK_COVERAGE.md) for supported families and conservative limits.
+Preserve sanitized compiled hook tags in optional container schema 3, retain schema 2 compatibility, and expose exact hook method targets plus registration uncertainty. The source-snapshot API is `inspectFrameworkHooks($analysis)`. Hook declarations do not prove request activation. All engine-0.5.0-rc.1 companion packages must be updated together. See [callback coverage](https://github.com/Byte-Kitsune/mago-doctrine-query-budget/blob/main/CALLBACK_COVERAGE.md) for supported families and conservative limits.

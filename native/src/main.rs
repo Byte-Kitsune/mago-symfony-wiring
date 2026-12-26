@@ -33,6 +33,7 @@ struct Request {
     nodes: Option<Vec<Value>>,
     hook_contracts: Option<Vec<String>>,
     sources: Option<Vec<SourceInput>>,
+    release: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +132,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Ok(request) if request.op == "init-budget" => {
+                    // Editors keep the worker alive, so the host names the snapshots it no longer holds.
+                    for released in request.release.unwrap_or_default() {
+                        sessions.remove(&released);
+                    }
                     let session = request.session.unwrap_or_else(|| "legacy".into());
                     if sessions.len() >= 16 && !sessions.contains_key(&session) {
                         return Err("Native project session limit reached".into());

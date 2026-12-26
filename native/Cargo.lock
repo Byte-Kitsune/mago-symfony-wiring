@@ -269,6 +269,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -347,8 +363,8 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mago-allocator"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "allocator-api2",
  "blink-alloc",
@@ -357,17 +373,18 @@ dependencies = [
 
 [[package]]
 name = "mago-bytes"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 
 [[package]]
 name = "mago-database"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "foldhash",
  "glob",
  "globset",
+ "ignore",
  "memchr",
  "notify",
  "rayon",
@@ -377,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "mago-extension-engine"
-version = "0.4.2"
+version = "0.5.0-rc.1"
 dependencies = [
  "mago-allocator",
  "mago-database",
@@ -392,8 +409,8 @@ dependencies = [
 
 [[package]]
 name = "mago-names"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "foldhash",
  "mago-allocator",
@@ -406,16 +423,16 @@ dependencies = [
 
 [[package]]
 name = "mago-php-version"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "schemars",
 ]
 
 [[package]]
 name = "mago-reporting"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "ariadne",
  "blake3",
@@ -436,16 +453,16 @@ dependencies = [
 
 [[package]]
 name = "mago-span"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "mago-database",
 ]
 
 [[package]]
 name = "mago-syntax"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "mago-allocator",
  "mago-database",
@@ -461,8 +478,8 @@ dependencies = [
 
 [[package]]
 name = "mago-syntax-core"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "mago-allocator",
  "mago-database",
@@ -472,17 +489,18 @@ dependencies = [
 
 [[package]]
 name = "mago-text-edit"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 
 [[package]]
 name = "mago-word"
-version = "1.56.3"
-source = "git+https://github.com/carthage-software/mago?rev=1993be090f12ea01d8c5715154659d7e75affe25#1993be090f12ea01d8c5715154659d7e75affe25"
+version = "1.71.0"
+source = "git+https://github.com/carthage-software/mago?rev=e28d4d419d058012d806d0c7843aa6724f06588a#e28d4d419d058012d806d0c7843aa6724f06588a"
 dependencies = [
  "foldhash",
  "itoa",
  "mago-bytes",
+ "parking_lot",
  "ryu",
 ]
 

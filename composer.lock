@@ -4,20 +4,20 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "d74882a212345ab5600b9ff9616942f5",
+    "content-hash": "f68a9d123baabae1db9993ba7166d8c9",
     "packages": [
         {
             "name": "carthage-software/mago",
-            "version": "1.50.0",
+            "version": "1.71.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/carthage-software/mago.git",
-                "reference": "74c48ba74d708f38259c6325a4f12ff443fb19bf"
+                "reference": "e28d4d419d058012d806d0c7843aa6724f06588a"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/carthage-software/mago/zipball/74c48ba74d708f38259c6325a4f12ff443fb19bf",
-                "reference": "74c48ba74d708f38259c6325a4f12ff443fb19bf",
+                "url": "https://api.github.com/repos/carthage-software/mago/zipball/e28d4d419d058012d806d0c7843aa6724f06588a",
+                "reference": "e28d4d419d058012d806d0c7843aa6724f06588a",
                 "shasum": ""
             },
             "require": {
@@ -25,7 +25,8 @@
                 "revolt/event-loop": "^1.0.9"
             },
             "require-dev": {
-                "phpunit/phpunit": "^10.5"
+                "phpunit/phpunit": "^10.5",
+                "twig/twig": "^3.30"
             },
             "suggest": {
                 "ext-curl": "To show binary download progress"
@@ -59,7 +60,7 @@
             ],
             "support": {
                 "issues": "https://github.com/carthage-software/mago/issues",
-                "source": "https://github.com/carthage-software/mago/tree/1.50.0"
+                "source": "https://github.com/carthage-software/mago/tree/1.71.0"
             },
             "funding": [
                 {
@@ -67,7 +68,7 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-09-21T11:41:07+00:00"
+            "time": "2026-12-26T13:21:08+00:00"
         },
         {
             "name": "nikic/php-parser",

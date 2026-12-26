@@ -240,6 +240,13 @@ fn first_class_callable(node: &Value) -> bool {
     arguments.len() == 1 && kind(&arguments[0]) == "VariadicPlaceholder"
 }
 
+/// Any placeholder makes a call expression create a closure instead of calling the target.
+fn partial_application(node: &Value) -> bool {
+    array(&node["args"])
+        .iter()
+        .any(|arg| ["ArgPlaceholder", "VariadicPlaceholder"].contains(&kind(arg)))
+}
+
 fn line(node: &Value) -> i64 {
     node["attributes"]["startLine"].as_i64().unwrap_or(-1)
 }
@@ -1030,11 +1037,11 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             }
             "Expr_MethodCall" | "Expr_NullsafeMethodCall" => {
                 let mut sum = self.expr(&expr["var"], class, file, env, stack);
-                if first_class_callable(expr) {
+                if partial_application(expr) {
                     if kind(&expr["name"]).starts_with("Expr_") {
                         sum = sum.plus(self.expr(&expr["name"], class, file, env, stack));
                     }
-                    return sum;
+                    return sum.plus(self.args(expr, class, file, env, stack).0);
                 }
                 let target = self.bound(&expr["var"], class, file, env);
                 let (argument_effects, arguments) = self.args(expr, class, file, env, stack);
@@ -1076,14 +1083,14 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                 })
             }
             "Expr_StaticCall" => {
-                if first_class_callable(expr) {
+                if partial_application(expr) {
                     let mut sum = Estimate::zero();
                     for selector in [&expr["class"], &expr["name"]] {
                         if kind(selector).starts_with("Expr_") {
                             sum = sum.plus(self.expr(selector, class, file, env, stack));
                         }
                     }
-                    return sum;
+                    return sum.plus(self.args(expr, class, file, env, stack).0);
                 }
                 let (sum, arguments) = self.args(expr, class, file, env, stack);
                 if is_name(&expr["class"]) && kind(&expr["name"]) == "Identifier" {
@@ -1195,12 +1202,13 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                 }
             }
             "Expr_FuncCall" => {
-                if first_class_callable(expr) {
-                    return if kind(&expr["name"]).starts_with("Expr_") {
+                if partial_application(expr) {
+                    let sum = if kind(&expr["name"]).starts_with("Expr_") {
                         self.expr(&expr["name"], class, file, env, stack)
                     } else {
                         Estimate::zero()
                     };
+                    return sum.plus(self.args(expr, class, file, env, stack).0);
                 }
                 let mut sum = if !is_name(&expr["name"]) {
                     self.expr(&expr["name"], class, file, env, stack)
@@ -1383,7 +1391,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                 ..Bound::default()
             };
         }
-        if !first_class_callable(node)
+        if !partial_application(node)
             && !contains_assignment(&node["args"])
             && let Some(value) = self.special_bound(node, class, file, env)
         {
@@ -1428,7 +1436,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             return value;
         }
         if kind(node) == "Expr_StaticCall"
-            && !first_class_callable(node)
+            && !partial_application(node)
             && self
                 .class_name(&node["class"], class)
                 .is_some_and(|owner| owner.eq_ignore_ascii_case("Closure"))
@@ -1438,7 +1446,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         {
             return self.bound(&node["args"][0]["value"], class, file, env);
         }
-        if !first_class_callable(node) && !contains_assignment(&node["args"]) {
+        if !partial_application(node) && !contains_assignment(&node["args"]) {
             let model = if ["Expr_MethodCall", "Expr_StaticCall"].contains(&kind(node))
                 && kind(&node["name"]) == "Identifier"
             {
@@ -1542,6 +1550,11 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                         .map(|c| (*c).clone())
                 }
             }
+            "Expr_MethodCall" | "Expr_StaticCall" | "Expr_FuncCall"
+                if partial_application(node) && !first_class_callable(node) =>
+            {
+                self.partial_callable(node, class, file, env)
+            }
             "Scalar_String" => {
                 let value = string(&node["value"]).trim_start_matches('\\');
                 Some(if let Some((owner, method)) = value.split_once("::") {
@@ -1629,6 +1642,65 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             },
             ..Bound::default()
         }
+    }
+    /// Models `f(?, $a)` as an arrow function over values captured when it is created.
+    /// The receiver and the given arguments were evaluated at creation, so the body only reads them.
+    fn partial_callable(
+        &mut self,
+        node: &Value,
+        class: &str,
+        file: &str,
+        env: &Scope,
+    ) -> Option<Callable> {
+        let named = if kind(node) == "Expr_FuncCall" {
+            is_name(&node["name"])
+        } else {
+            kind(&node["name"]) == "Identifier"
+        };
+        if !named
+            || array(&node["args"])
+                .iter()
+                .any(|arg| kind(arg) == "VariadicPlaceholder" || arg["unpack"] == true)
+        {
+            return None;
+        }
+        fn variable(name: &str) -> Value {
+            serde_json::json!({"nodeType":"Expr_Variable","name":name,"attributes":{}})
+        }
+        let mut scope = Scope::default();
+        let mut capture = |name: &str, mut value: Bound| {
+            value.argument_name = None;
+            if let Some(object) = &value.object {
+                scope.insert(name.into(), object.clone());
+            }
+            scope.values.insert(name.into(), value);
+        };
+        // The span belongs to the closure; its host type must not be read as the call result.
+        let mut call = node.clone();
+        call["attributes"] = serde_json::json!({"startLine": line(node)});
+        if kind(node) == "Expr_MethodCall" {
+            let receiver = self.bound(&node["var"], class, file, env);
+            capture("\0receiver", receiver);
+            call["var"] = variable("\0receiver");
+        }
+        let mut parameters = Vec::new();
+        for (index, arg) in array(&node["args"]).iter().enumerate() {
+            let name = format!("\0argument{index}");
+            if kind(arg) == "ArgPlaceholder" {
+                parameters.push(serde_json::json!({"nodeType":"Param","var":variable(&name),"type":null,"default":null,"byRef":false,"variadic":false,"attributes":{}}));
+                call["args"][index] = serde_json::json!({"nodeType":"Arg","value":variable(&name),"name":arg["name"],"unpack":false,"byRef":false,"attributes":{}});
+            } else {
+                let value = self.bound(&arg["value"], class, file, env);
+                capture(&name, value);
+                call["args"][index]["value"] = variable(&name);
+            }
+        }
+        Some(Callable::Closure {
+            node: serde_json::json!({"nodeType":"Expr_ArrowFunction","params":parameters,"expr":call,"static":true,"attributes":node["attributes"]}),
+            scope,
+            class: class.into(),
+            file: file.into(),
+        })
     }
     fn class_name(&self, node: &Value, class: &str) -> Option<String> {
         if !is_name(node) {
@@ -2450,7 +2522,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             "Expr_New" if is_name(&expr["class"]) => return Some(name(&expr["class"])),
             _ => {}
         }
-        if !first_class_callable(expr)
+        if !partial_application(expr)
             && ["Expr_MethodCall", "Expr_StaticCall"].contains(&kind(expr))
             && kind(&expr["name"]) == "Identifier"
         {
@@ -3063,7 +3135,7 @@ fn breaker(node: &Value, name_: &str, function: bool) -> bool {
         {
             return;
         }
-        if !first_class_callable(node)
+        if !partial_application(node)
             && kind(node)
                 == if function {
                     "Expr_FuncCall"

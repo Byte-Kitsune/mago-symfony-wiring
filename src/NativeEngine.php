@@ -9,6 +9,8 @@ final class Engine
 {
     private static ?self $instance = null;
     private static int $nextSession = 1;
+    /** @var list<string> Budget sessions whose analysis snapshot is gone; the next session start frees them. */
+    private static array $released = [];
     private mixed $process;
     private array $pipes;
     private bool $busy = false;
@@ -82,8 +84,16 @@ final class Engine
         self::$instance ??= new self();
         $positions = array_map(static fn (array $values): object => (object) $values, $constructorBindings);
         $session = (string) self::$nextSession++;
-        self::$instance->request(['op' => 'init-budget', 'session' => $session, 'program' => (object) [], 'bindings' => (object) $bindings, 'constructor_bindings' => (object) $positions]);
+        $released = self::$released;
+        self::$released = [];
+        self::$instance->request(['op' => 'init-budget', 'release' => $released, 'session' => $session, 'program' => (object) [], 'bindings' => (object) $bindings, 'constructor_bindings' => (object) $positions]);
         return $session;
+    }
+
+    /** Queues a session for release. Safe in destructors: it never talks to the engine itself. */
+    public static function releaseBudget(string $session): void
+    {
+        self::$released[] = $session;
     }
 
     public static function indexBudgetSource(string $session, string $file, string $source): array

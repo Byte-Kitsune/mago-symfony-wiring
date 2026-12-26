@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0-RC1 — 2026-12-26
+
+- **Requires Mago 1.70 or later** (`^1.70`, previously `^1.50`). CI covers 1.70.0 and the latest 1.x release.
+- Register `#[Required]` methods as class initializers. Mago no longer reports `missing-constructor` or `uninitialized-property` for properties that Symfony sets through them, including setters from traits.
+- Document `[linter.rules]` for `no-hardcoded-secret`: Mago configures `enabled`, `level` and `exclude` of extension rules natively.
+- Add a `mago language-server` regression test.
+- Shared engine 0.5.0-rc.1 (assets from Architecture Graph v1.5.0-RC1), built on the Mago 1.71.0 parser. It uses its own cache directory; update all companion packages together (Architecture Graph 1.5.0-RC1, Doctrine Query Budget 1.3.0-RC1, Symfony Wiring 1.4.0-RC1).
+- The native parser accepts PHP 8.6 partial application placeholders (`f(?, $a)`, `f(name: ?)`). Such a file was reported as incomplete before.
+
 ## 1.3.2 — 2026-12-15
 
 - Shared engine 0.4.2 (assets from Architecture Graph v1.4.5). It installs into its own cache directory, so cached 0.4.1 binaries are replaced; update all companion packages together (Architecture Graph 1.4.5, Doctrine Query Budget 1.2.2, Symfony Wiring 1.3.2).
