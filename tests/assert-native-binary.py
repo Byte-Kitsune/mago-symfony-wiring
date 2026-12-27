@@ -29,11 +29,6 @@ if platform.startswith("linux-"):
                         break
                     if tag == 1:  # DT_NEEDED
                         raise SystemExit("musl release must not require shared libraries")
-elif platform.startswith("macos-"):
-    if data[:4] != b"\xcf\xfa\xed\xfe":
-        raise SystemExit("Expected a little-endian Mach-O64 release binary")
-    expected = {"macos-x86_64": 0x01000007, "macos-arm64": 0x0100000C}[platform]
-    machine = struct.unpack_from("<I", data, 4)[0]
 else:
     raise SystemExit("Unsupported release platform")
 if machine != expected:

@@ -1,0 +1,12 @@
+# One command per line, run by tools/check.sh. "rust:" lines run only with the native backend.
+rust: php tests/assert-native-platform.php
+rust: php tests/assert-native-runtime.php
+rust: php tests/assert-native-trace-path.php
+rust: php tests/native-ast-parity.php native/tests/fixtures/syntax-coverage.php $(find src -name "*.php")
+rust: php tests/assert-native-install.php
+find src -name "*.php" -print0 | xargs -0 -n1 php -l
+php tests/framework-hook-tags.php
+sh tests/smoke.sh
+sh tests/required-initializer-smoke.sh
+python3 tests/language-server-smoke.py examples/formatter src/Example.php byte-kitsune/symfony-wiring/unresolved-target
+rust: python3 tests/native-parity.py "$GITHUB_WORKSPACE"

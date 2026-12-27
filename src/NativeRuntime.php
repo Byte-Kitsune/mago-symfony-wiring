@@ -55,17 +55,37 @@ final class Runtime
         return 'musl';
     }
 
-    public static function install(): string
+    private static function cacheDirectory(): string
     {
-        $platform = self::platform();
         $cache = getenv('XDG_CACHE_HOME');
         if (!is_string($cache) || $cache === '') {
             $home = getenv('HOME');
             if (!is_string($home) || $home === '') throw new \RuntimeException('Set XDG_CACHE_HOME or MAGO_NATIVE_ENGINE for the native engine.');
             $cache = $home . '/.cache';
         }
-        $directory = $cache . '/mago-extension-engine/' . self::VERSION . '/' . $platform;
+        $directory = $cache . '/mago-extension-engine/' . self::VERSION . '/' . self::platform();
         if (!is_dir($directory) && !@mkdir($directory, 0700, true) && !is_dir($directory)) throw new \RuntimeException('Cannot create native engine cache.');
+        return $directory;
+    }
+
+    /** Puts an engine built on this machine where all companion packages look for it. */
+    public static function installBuild(string $binary): string
+    {
+        $directory = self::cacheDirectory();
+        $path = $directory . '/mago-extension-engine';
+        $temporary = tempnam($directory, 'engine-');
+        if ($temporary === false) throw new \RuntimeException('Cannot install built native engine.');
+        if (!copy($binary, $temporary) || !chmod($temporary, 0700) || !rename($temporary, $path)) {
+            @unlink($temporary);
+            throw new \RuntimeException('Cannot install built native engine.');
+        }
+        return $path;
+    }
+
+    public static function install(): string
+    {
+        $platform = self::platform();
+        $directory = self::cacheDirectory();
         $path = $directory . '/mago-extension-engine';
         if (is_link($path)) throw new \RuntimeException('Native engine cache executable must not be a symlink.');
         if (is_file($path) && is_executable($path)) return $path;
@@ -106,7 +126,7 @@ final class Runtime
     {
         $context = stream_context_create(['http' => ['timeout' => 60, 'header' => "User-Agent: mago-extension-engine-installer\r\n", 'follow_location' => 1, 'max_redirects' => 5]]);
         $stream = @fopen($url, 'rb', false, $context);
-        if ($stream === false) throw new \RuntimeException('Cannot download native engine release asset. Set MAGO_NATIVE_ENGINE for offline use.');
+        if ($stream === false) throw new \RuntimeException('Cannot download native engine release asset. Build it with "php bin/install-native.php --build" in this package, or set MAGO_NATIVE_ENGINE.');
         try {
             $bytes = stream_get_contents($stream, $limit + 1);
             if (!is_string($bytes) || $bytes === '' || strlen($bytes) > $limit) throw new \RuntimeException('Invalid or oversized native engine release asset.');

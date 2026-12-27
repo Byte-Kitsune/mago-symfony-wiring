@@ -2,7 +2,7 @@
 
 Rust is the default computational backend for all three extensions. PHP retains the version-matched Mago SDK adapter, policy/configuration loaders, binding proofs and reporting; Symfony container export still executes in PHP.
 
-The engine is resolved from MAGO_NATIVE_ENGINE, a local native/bin or native/target/release build, then the shared user cache. When missing, the platform-specific release asset is installed once after SHA-256 verification. macOS arm64, macOS x86_64, Linux x86_64 and Linux aarch64/arm64 have CI build/test coverage. Linux aarch64 and arm64 host names both select the `mago-extension-engine-linux-arm64` asset. Linux arm64 builds and complete fixture tests run natively on Ubuntu 22.04 ARM runners against the minimum and latest supported Mago. GNU Linux assets retain their existing names and glibc requirements; the GNU arm64 binary is built on glibc 2.35 (Ubuntu 22.04). Additional `linux-x86_64-musl` and `linux-arm64-musl` assets are statically linked, with no dynamic loader or shared-library dependency. They are built and executed natively on each Linux architecture with minimum/latest compatible Mago, plus PHP adapter/runtime tests in Alpine containers. All extensions reuse the same engine version. Rust compilation is not needed for release binaries.
+The engine is resolved from MAGO_NATIVE_ENGINE, a local native/bin or native/target/release build, then the shared user cache. When missing, the platform-specific release asset is installed once after SHA-256 verification. Release binaries exist for Linux x86_64 and arm64; `aarch64` and `arm64` hosts both use the `arm64` asset. There are no macOS binaries, because linking them needs a Mac: [build the engine once](#installation-and-offline-use) there. The GNU Linux binaries need glibc 2.28 or later. The `linux-x86_64-musl` and `linux-arm64-musl` assets are statically linked, with no dynamic loader or shared-library dependency. The x86_64 binaries pass the full test suite before each release, and the musl one also runs in Alpine when Docker is available; the arm64 binaries are cross-compiled and only their file format is verified. All extensions reuse the same engine version. Rust compilation is not needed for release binaries.
 
 ## Linux libc selection
 
@@ -18,13 +18,23 @@ php vendor/byte-kitsune/mago-architecture-graph/bin/install-native.php
 
 Equivalent installers are provided by the other packages. Set XDG_CACHE_HOME to choose the shared cache. Set MAGO_NATIVE_DOWNLOAD=0 to disable downloads after preinstallation. An unavailable or incompatible engine produces an error; it never selects the PHP backend automatically.
 
-For a source build:
+To compile the engine on your own machine (Linux or macOS) instead of downloading it:
+
+```sh
+php vendor/byte-kitsune/mago-symfony-wiring/bin/install-native.php --build
+```
+
+This needs [Rust](https://rustup.rs) and Git access to github.com for the Mago parser, takes a few minutes and installs into the same shared cache, so all three extensions use it. Repeat it after an update that changes the engine version.
+
+For development, build in the checkout and select the result explicitly:
 
 ```sh
 cargo +1.100.0 build --release --locked --manifest-path native/Cargo.toml
 export MAGO_NATIVE_ENGINE=/absolute/path/to/native/target/release/mago-extension-engine
 mago analyze
 ```
+
+`tools/build-engine.sh OUTPUT_DIR [PLATFORM...]` builds the release binaries on Linux.
 
 Source builds use Rust 1.100.0 because the pinned Mago parser dependency declares that requirement. The host SDK continues to support Mago >=1.70,<2.0. Older binaries must be replaced with engine 0.5.0-rc.1.
 

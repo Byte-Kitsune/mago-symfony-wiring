@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **No macOS binaries any more.** On a Mac, build the engine once with `bin/install-native.php --build` (needs Rust); all three extensions use the result. This also works on Linux. The error for a missing binary names the command.
+- Checks, builds and releases run locally with `tools/check.sh`, `tools/build-engine.sh` and `tools/release.sh`; the GitHub Actions workflows are removed.
+- GNU Linux binaries need glibc 2.28 or later, whatever machine builds them.
+
 ## 1.4.0-RC1 — 2026-12-26
 
 - **Requires Mago 1.70 or later** (`^1.70`, previously `^1.50`). CI covers 1.70.0 and the latest 1.x release.

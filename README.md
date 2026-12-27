@@ -1,8 +1,5 @@
 # Mago Symfony Wiring
 
-[![Tests](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/check.yml)
-[![Security Check](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/Byte-Kitsune/mago-symfony-wiring/actions/workflows/security.yml)
-
 Dev-container evidence for Symfony service wiring in [Mago](https://mago.carthage.software/1.71.0/en/). This **Analyzer** plugin checks constructor `#[Target]` bindings and adds proven autowiring references to Mago's symbol graph. The analyzer reads a sanitized reference; it never boots Symfony or executes application PHP.
 
 Start with the [small runnable example](examples/README.md) to see why a dev service override and a named `#[Target]` need explicit wiring evidence.
@@ -11,7 +8,7 @@ Start with the [small runnable example](examples/README.md) to see why a dev ser
 
 The Composer requirement `^1.70` permits later Mago 1.x releases and excludes 2.x.
 Mago 1.70 is the tested API floor; older releases are not covered.
-CI checks this floor and the latest compatible 1.x release.
+Every release is checked against this floor and the latest compatible 1.x release.
 
 Requires PHP 8.2+ and Mago >=1.70.0,<2.0.0. Pin the release in your project:
 
@@ -150,6 +147,16 @@ composer install
 sh tests/smoke.sh
 ```
 
+Checks, builds and releases run on a Linux machine; there are no GitHub Actions. `tools/check.sh` needs PHP, Composer, Python 3 and rustup, works on a temporary copy, and covers the oldest and newest supported Mago with both backends. The Alpine test runs only when Docker does.
+
+```sh
+tools/check.sh
+tools/release.sh 1.2.3-RC1 --dry-run
+tools/release.sh 1.2.3-RC1
+```
+
+`release.sh` runs the checks, then tags the commit, pushes it and creates the GitHub release with `gh`; a version suffix makes it a prerelease. It uses the engine published with Architecture Graph, so release that package first.
+
 The [fixture](tests/corpus) exercises YAML, PHP, dev overrides, `#[Target]` and incomplete bindings. A second [fixture](tests/parity-fixture) compiles a real Symfony container and checks matching and drifting bindings. Licensed under [MIT](LICENSE).
 
 ## Optional PHP/YAML configuration security (1.1.0)
@@ -228,7 +235,13 @@ Output is the JSON report described above. Exit codes: `0` clean within the supp
 Rust is the default computational backend on this development branch. The
 version-matched PHP SDK adapter remains. Missing native binaries are installed
 from the platform release asset into a shared cache after checksum verification.
-Linux x86_64 and both macOS architectures are covered by native-mode CI.
+Binaries are published for Linux x86_64 and arm64. **On macOS**, or if you prefer your
+own build, compile the engine once (needs [Rust](https://rustup.rs)). All three
+extensions then use it:
+
+```sh
+php vendor/byte-kitsune/mago-symfony-wiring/bin/install-native.php --build
+```
 
 See [native backend details](NATIVE_BACKEND.md) for offline installation, source
 builds, explicit reference-backend comparisons and the pending project-specific
