@@ -7,8 +7,8 @@ namespace ByteKitsune\MagoNative;
 /** Installs publisher release assets; analyzed source never selects an executable. */
 final class Runtime
 {
-    public const VERSION = '0.5.0-rc.1';
-    private const RELEASE = 'https://github.com/Byte-Kitsune/mago-architecture-graph/releases/download/v1.5.0-RC1/';
+    public const VERSION = '0.5.0';
+    private const RELEASE = 'https://github.com/Byte-Kitsune/mago-architecture-graph/releases/download/v1.5.0/';
 
     public static function executable(): string
     {

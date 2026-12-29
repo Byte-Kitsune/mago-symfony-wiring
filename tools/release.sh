@@ -16,7 +16,7 @@ trap 'rm -rf "$work"' EXIT
 awk -v heading="## $version " 'index($0, "## ") == 1 { on = index($0 " ", heading) == 1; next } on' CHANGELOG.md > "$work/notes.md"
 grep -q '[^[:space:]]' "$work/notes.md" || fail "CHANGELOG.md has no section for $version."
 [ -z "$(git ls-remote origin "refs/tags/$tag")" ] || fail "$tag already exists on GitHub."
-[ -n "$dry" ] || gh auth status >/dev/null || fail "Sign in with: gh auth login"
+[ -n "$dry" ] || [ "$(gh api "repos/$repository" --jq .permissions.push)" = true ] || fail "No write access to $repository. Sign in with: gh auth login"
 
 # Architecture Graph publishes the engine that all three packages download.
 download=$(sed -n "s/.*RELEASE = '\(.*\)';.*/\1/p" src/NativeRuntime.php)
@@ -43,5 +43,5 @@ if [ -n "$dry" ]; then
 fi
 branch=$(git symbolic-ref --short HEAD)
 git tag "$tag" "$commit"
-git push --atomic origin "$branch" "$tag"
-gh release create "$tag" "${assets[@]}" --repo "$repository" --verify-tag --title "$version" --notes-file "$work/notes.md" "${flags[@]}"
+git push --atomic origin "$branch" "$tag" || { git tag -d "$tag"; fail "GitHub rejected the push; nothing was published."; }
+gh release create "$tag" "${assets[@]}" --repo "$repository" --title "$version" --notes-file "$work/notes.md" "${flags[@]}"

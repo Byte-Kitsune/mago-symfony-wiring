@@ -13,7 +13,7 @@ Every release is checked against this floor and the latest compatible 1.x releas
 Requires PHP 8.2+ and Mago >=1.70.0,<2.0.0. Pin the release in your project:
 
 ```sh
-composer require --dev "carthage-software/mago:^1.70" byte-kitsune/mago-symfony-wiring:1.4.0-RC1
+composer require --dev "carthage-software/mago:^1.70" byte-kitsune/mago-symfony-wiring:1.4.0
 ```
 
 Add an extension host to `mago.toml`:
@@ -249,4 +249,4 @@ recursion investigation.
 
 ## Framework callbacks
 
-Preserve sanitized compiled hook tags in optional container schema 3, retain schema 2 compatibility, and expose exact hook method targets plus registration uncertainty. The source-snapshot API is `inspectFrameworkHooks($analysis)`. Hook declarations do not prove request activation. All engine-0.5.0-rc.1 companion packages must be updated together. See [callback coverage](https://github.com/Byte-Kitsune/mago-doctrine-query-budget/blob/main/CALLBACK_COVERAGE.md) for supported families and conservative limits.
+Preserve sanitized compiled hook tags in optional container schema 3, retain schema 2 compatibility, and expose exact hook method targets plus registration uncertainty. The source-snapshot API is `inspectFrameworkHooks($analysis)`. Hook declarations do not prove request activation. All engine-0.5.0 companion packages must be updated together. See [callback coverage](https://github.com/Byte-Kitsune/mago-doctrine-query-budget/blob/main/CALLBACK_COVERAGE.md) for supported families and conservative limits.

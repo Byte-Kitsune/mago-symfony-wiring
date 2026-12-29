@@ -6,7 +6,7 @@ The engine is resolved from MAGO_NATIVE_ENGINE, a local native/bin or native/tar
 
 ## Linux libc selection
 
-The installer reads the running PHP process's loaded libraries from `/proc/self/maps` to distinguish glibc from musl without running shell commands. Alpine/musl selects the static `-musl` asset. If libc cannot be identified (for example, restricted procfs or static PHP), the portable static musl asset is selected. GNU and musl engines use separate cache directories; a previously cached GNU executable is not reused on musl. The engine protocol version is 0.5.0-rc.1.
+The installer reads the running PHP process's loaded libraries from `/proc/self/maps` to distinguish glibc from musl without running shell commands. Alpine/musl selects the static `-musl` asset. If libc cannot be identified (for example, restricted procfs or static PHP), the portable static musl asset is selected. GNU and musl engines use separate cache directories; a previously cached GNU executable is not reused on musl. The engine protocol version is 0.5.0.
 
 ## Installation and offline use
 
@@ -36,7 +36,7 @@ mago analyze
 
 `tools/build-engine.sh OUTPUT_DIR [PLATFORM...]` builds the release binaries on Linux.
 
-Source builds use Rust 1.100.0 because the pinned Mago parser dependency declares that requirement. The host SDK continues to support Mago >=1.70,<2.0. Older binaries must be replaced with engine 0.5.0-rc.1.
+Source builds use Rust 1.100.0 because the pinned Mago parser dependency declares that requirement. The host SDK continues to support Mago >=1.70,<2.0. Older binaries must be replaced with engine 0.5.0.
 
 ## Parsing and diagnostics
 
@@ -66,4 +66,4 @@ Higher-order execution through `array_map` currently has an unknown query bound 
 
 ## Engine 0.4.x
 
-The shared kernel is synchronized with Doctrine Query Budget callback-effects improvements. Engine binaries and SHA-256 checksums are downloaded from Architecture Graph v1.5.0-RC1 into a separate cache; `MAGO_NATIVE_ENGINE` remains an explicit override. Engine 0.4.1 (Architecture Graph v1.4.1) completes native PHP syntax coverage and replaces 0.4.0 in its own cache directory. Engine 0.4.2 (Architecture Graph v1.4.5) speeds up indexing, syntax transport and batched host queries and replaces 0.4.1 the same way. Engine 0.5.0-rc.1 (Architecture Graph v1.5.0-RC1) uses the Mago 1.71.0 parser, accepts partial application placeholders and releases query-budget sessions. All adapters in a shared worker must use engine 0.5.0-rc.1.
+The shared kernel is synchronized with Doctrine Query Budget callback-effects improvements. Engine binaries and SHA-256 checksums are downloaded from Architecture Graph v1.5.0 into a separate cache; `MAGO_NATIVE_ENGINE` remains an explicit override. Engine 0.4.1 (Architecture Graph v1.4.1) completes native PHP syntax coverage and replaces 0.4.0 in its own cache directory. Engine 0.4.2 (Architecture Graph v1.4.5) speeds up indexing, syntax transport and batched host queries and replaces 0.4.1 the same way. Engine 0.5.0 (Architecture Graph v1.5.0) uses the Mago 1.71.0 parser, accepts partial application placeholders and releases query-budget sessions. All adapters in a shared worker must use engine 0.5.0.
