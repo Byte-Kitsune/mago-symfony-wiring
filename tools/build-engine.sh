@@ -9,7 +9,7 @@ mkdir -p "$1"; output=$(cd "$1" && pwd); shift
 [ $# -gt 0 ] || set -- linux-x86_64 linux-arm64 linux-x86_64-musl linux-arm64-musl
 
 export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.100.0}
-rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt >/dev/null 2>&1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --no-self-update --profile minimal --component clippy --component rustfmt >/dev/null
 
 zig=0.17.1 zigbuild=0.25.1
 tools=${XDG_CACHE_HOME:-$HOME/.cache}/mago-extension-tools/zig-$zig-zigbuild-$zigbuild
@@ -30,7 +30,7 @@ for platform; do
         *) echo "Unknown platform: $platform" >&2; exit 2 ;;
     esac
     echo "Building $platform"
-    rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$target" >/dev/null 2>&1
+    rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$target" >/dev/null
     cargo zigbuild --quiet --release --locked --manifest-path "$root/native/Cargo.toml" --target "$target$suffix"
     asset=mago-extension-engine-$platform
     cp "$CARGO_TARGET_DIR/$target/release/mago-extension-engine" "$output/$asset"

@@ -155,6 +155,14 @@ tools/release.sh 1.2.3-RC1 --dry-run
 tools/release.sh 1.2.3-RC1
 ```
 
+None of this has to be installed: with Docker, `tools/docker.sh` runs the same commands in a container. Its first start builds the image; toolchains, downloads and the GitHub login are kept in `~/.cache/mago-extension-docker`.
+
+```sh
+tools/docker.sh gh auth login
+tools/docker.sh tools/release.sh 1.2.3 --dry-run
+tools/docker.sh tools/release.sh 1.2.3
+```
+
 `release.sh` runs the checks, then tags the commit, pushes it and creates the GitHub release with `gh`; a version suffix makes it a prerelease. It uses the engine published with Architecture Graph, so release that package first.
 
 The [fixture](tests/corpus) exercises YAML, PHP, dev overrides, `#[Target]` and incomplete bindings. A second [fixture](tests/parity-fixture) compiles a real Symfony container and checks matching and drifting bindings. Licensed under [MIT](LICENSE).
