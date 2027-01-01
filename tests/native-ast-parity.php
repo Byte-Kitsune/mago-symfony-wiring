@@ -18,7 +18,7 @@ use PhpParser\NodeVisitor\NameResolver;
 // Stmt_Nop only carries trailing comments (php-parser) or empty `;` statements.
 const IGNORED = ['Stmt_Use', 'Stmt_GroupUse', 'Stmt_InlineHTML', 'Stmt_Nop'];
 
-function shape(mixed $value): mixed
+function shape(mixed $value, bool $function = false): mixed
 {
     if (is_array($value)) {
         $result = [];
@@ -29,11 +29,12 @@ function shape(mixed $value): mixed
         return $result;
     }
     if (!$value instanceof Node) return $value;
-    if ($value instanceof Node\Name) return [$value->getType() === 'Name' ? 'Name' : 'Name_FullyQualified', $value->toString()];
+    if ($value instanceof Node\Name) return [$value->getType() === 'Name' ? 'Name' : 'Name_FullyQualified', $value->toString(), $function ? $value->getAttribute('namespacedName')?->toString() : null];
     $result = ['@' => $value->getType()];
+    if ($value instanceof Node\Stmt\ClassLike || $value instanceof Node\Stmt\Function_ || $value instanceof Node\Const_) $result['namespacedName'] = ($value->namespacedName ?? null)?->toString();
     foreach ($value->getSubNodeNames() as $name) {
         if ($name === 'namespacedName') continue;
-        $result[$name] = shape($value->$name);
+        $result[$name] = shape($value->$name, $name === 'name' && $value instanceof Node\Expr\FuncCall);
     }
     return $result;
 }
@@ -61,7 +62,8 @@ foreach (array_slice($argv, 1) as $file) {
     }
     $resolve = static fn (array $nodes): array => (new NodeTraverser(new NameResolver()))->traverse($nodes);
     try {
-        $native = shape($resolve((new ByteKitsune\MagoNative\Parser())->parse($source)));
+        // Names must already be resolved: the analyzers use the native tree as it is.
+        $native = shape((new ByteKitsune\MagoNative\Parser())->parse($source));
     } catch (Throwable $error) {
         echo "FAIL {$file}: native: ", $error->getMessage(), "\n";
         ++$failed;
