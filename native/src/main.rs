@@ -1,6 +1,9 @@
-use mago_extension_engine::analyze;
+use mago_extension_engine::{
+    analyze,
+    tree::{Compact, Map, Value},
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -45,10 +48,21 @@ struct SourceInput {
 
 const MAX_BATCH_SOURCES: usize = 512;
 
-/// Parse independent sources on all available cores; results keep the input order.
+/// Parsed nodes and type candidates of one source.
 type ParsedSource = Result<(Vec<Value>, Vec<(i64, i64)>), String>;
 
-fn parse_parallel(sources: &[SourceInput]) -> Vec<ParsedSource> {
+fn parse_indexed(source: &str) -> ParsedSource {
+    mago_extension_engine::syntax::parse(source).map(|nodes| {
+        let candidates = mago_extension_engine::budget::type_candidates(&nodes);
+        (nodes, candidates)
+    })
+}
+
+/// Handle independent sources on all available cores; results keep the input order.
+fn parallel<T: Send>(
+    sources: &[SourceInput],
+    handle: fn(&str) -> Result<T, String>,
+) -> Vec<Result<T, String>> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, 8)
@@ -60,13 +74,7 @@ fn parse_parallel(sources: &[SourceInput]) -> Vec<ParsedSource> {
             .map(|part| {
                 let worker = scope.spawn(move || {
                     part.iter()
-                        .map(|input| {
-                            mago_extension_engine::syntax::parse(&input.source).map(|nodes| {
-                                let candidates =
-                                    mago_extension_engine::budget::type_candidates(&nodes);
-                                (nodes, candidates)
-                            })
-                        })
+                        .map(|input| handle(&input.source))
                         .collect::<Vec<_>>()
                 });
                 (part.len(), worker)
@@ -75,12 +83,67 @@ fn parse_parallel(sources: &[SourceInput]) -> Vec<ParsedSource> {
         workers
             .into_iter()
             .flat_map(|(len, worker)| {
-                worker
-                    .join()
-                    .unwrap_or_else(|_| vec![Err("Native syntax worker failed.".into()); len])
+                worker.join().unwrap_or_else(|_| {
+                    (0..len)
+                        .map(|_| Err("Native syntax worker failed.".into()))
+                        .collect()
+                })
             })
             .collect()
     })
+}
+
+/// The syntax nodes of a source, encoded for PHP.
+fn encoded_syntax(source: &str) -> Result<String, String> {
+    let nodes = Value::from(mago_extension_engine::syntax::parse(source)?);
+    serde_json::to_string(&Compact(&nodes)).map_err(|error| error.to_string())
+}
+
+/// Answers `ast` for one source and `asts` for several, which are parsed in parallel.
+fn syntax(source: Option<String>, sources: Option<Vec<SourceInput>>) -> Result<Reply, String> {
+    Ok(Reply::Syntax(match (source, sources) {
+        (Some(source), None) => vec![encoded_syntax(&source)],
+        (None, Some(sources)) if (1..=MAX_BATCH_SOURCES).contains(&sources.len()) => {
+            parallel(&sources, encoded_syntax)
+        }
+        _ => return Err("Missing AST source or batch limit exceeded".into()),
+    }))
+}
+
+/// Which type candidates the host has already been asked for, per file.
+#[derive(Default)]
+struct Prefetched(HashMap<String, Vec<i64>>);
+
+impl Prefetched {
+    /// Methods of a file that are asked for one by one. Often only a few methods of a class are
+    /// evaluated; once more are, one request for the whole file is cheaper.
+    const SINGLE_METHODS: usize = 3;
+    const WHOLE_FILE: i64 = -1;
+
+    /// The candidates to send along with a query: those of its method, later those of the file.
+    fn select<'a>(
+        &mut self,
+        program: &'a mago_extension_engine::budget::Program,
+        file: &str,
+        expression: (i64, i64),
+    ) -> Option<&'a [(i64, i64)]> {
+        let done = self.0.entry(file.to_owned()).or_default();
+        if done.contains(&Self::WHOLE_FILE) {
+            return None;
+        }
+        let method = program.callable_type_candidates(file, expression);
+        if let Some((start, candidates)) = method {
+            if done.contains(&start) {
+                return None;
+            }
+            if done.len() < Self::SINGLE_METHODS {
+                done.push(start);
+                return Some(candidates);
+            }
+        }
+        done.push(Self::WHOLE_FILE);
+        Some(program.type_candidates(file))
+    }
 }
 
 type ProjectSession = (
@@ -89,6 +152,7 @@ type ProjectSession = (
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, Option<String>>>,
     // Expression metadata from the PHP host for this session's immutable analysis snapshot.
     HashMap<(String, i64, i64), Value>,
+    Prefetched,
     // Estimates shared by all entrypoints of the session; cleared whenever the program changes.
     mago_extension_engine::budget::Memo,
 );
@@ -96,12 +160,16 @@ type ProjectSession = (
 const MAX_METADATA_ENTRIES: usize = 1_000_000;
 const MAX_CALLBACK_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 
+macro_rules! reply {
+    ($($json:tt)+) => { Reply::Json(json!($($json)+)) };
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("mago-extension-engine {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let mut cache: HashMap<[u8; 32], (Value, usize)> = HashMap::new();
+    let mut cache: HashMap<[u8; 32], std::sync::Arc<str>> = HashMap::new();
     let mut bytes = 0usize;
     let mut hits = 0usize;
     let mut sessions: std::collections::BTreeMap<String, ProjectSession> =
@@ -115,21 +183,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut line = String::new();
         let count = input.by_ref().take(64 * 1024 * 1024).read_line(&mut line)?;
         if count == 0 {
-            break;
+            // The process ends here; the host waits for it, so leave the memory to the system.
+            std::process::exit(0);
         }
         let result = if !line.ends_with('\n') {
-            json!({"error":"Request exceeds transport limit or is truncated."})
+            reply!({"error":"Request exceeds transport limit or is truncated."})
         } else {
             match serde_json::from_str::<Request>(&line) {
                 Ok(request) if request.op == "info" => {
-                    json!({"schema":"1","result":{"version":env!("CARGO_PKG_VERSION"),"protocol":"1"}})
+                    reply!({"schema":"1","result":{"version":env!("CARGO_PKG_VERSION"),"protocol":"1"}})
                 }
-                Ok(request) if request.op == "ast" => {
-                    let source = request.source.ok_or("Missing AST source")?;
-                    match mago_extension_engine::syntax::parse(&source) {
-                        Ok(nodes) => envelope(Value::from(nodes)),
-                        Err(error) => json!({"schema":"1","error":error}),
-                    }
+                Ok(request) if matches!(request.op.as_str(), "ast" | "asts") => {
+                    syntax(request.source, request.sources)?
                 }
                 Ok(request) if request.op == "init-budget" => {
                     // Editors keep the worker alive, so the host names the snapshots it no longer holds.
@@ -147,14 +212,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             request.bindings.unwrap_or_default(),
                             request.constructor_bindings.unwrap_or_default(),
                             HashMap::new(),
+                            Prefetched::default(),
                             HashMap::new(),
                         ),
                     );
-                    json!({"schema":"1","result":{}})
+                    reply!({"schema":"1","result":{}})
                 }
                 Ok(request) if request.op == "framework-hook-classes" => {
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, _, _, _, _) = sessions
+                    let (program, ..) = sessions
                         .get(&session)
                         .ok_or("Missing native project session")?;
                     let contracts = request
@@ -163,13 +229,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if contracts.len() > 256 {
                         return Err("Framework hook contract limit exceeded".into());
                     }
-                    json!({"schema":"1","result":program.framework_hook_classes(&contracts)})
+                    reply!({"schema":"1","result":program.framework_hook_classes(&contracts)})
                 }
                 Ok(request) if request.op == "index-budget-source" => {
                     let source = request.source.ok_or("Missing source")?;
                     let file = request.file.ok_or("Missing source location")?;
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, bindings, constructor_bindings, _, memo) = sessions
+                    let (program, bindings, constructor_bindings, _, _, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing native project session")?;
                     memo.clear();
@@ -177,9 +243,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(nodes) => {
                             let metadata =
                                 program.index_source(nodes, &file, bindings, constructor_bindings);
-                            envelope(Value::from(metadata))
+                            Reply::Tree(Value::from(metadata))
                         }
-                        Err(error) => json!({"schema":"1","error":error}),
+                        Err(error) => reply!({"schema":"1","error":error}),
                     }
                 }
                 Ok(request) if request.op == "index-budget-sources" => {
@@ -188,11 +254,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("Native source batch limit exceeded".into());
                     }
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, bindings, constructor_bindings, _, memo) = sessions
+                    let (program, bindings, constructor_bindings, _, _, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing native project session")?;
                     memo.clear();
-                    let parsed = parse_parallel(&sources);
+                    let parsed = parallel(&sources, parse_indexed);
                     let mut trees = Vec::with_capacity(parsed.len());
                     let results: Vec<Value> = sources
                         .iter()
@@ -207,18 +273,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     candidates,
                                 );
                                 trees.push(nodes);
-                                json!({"result": metadata})
+                                record("result", metadata)
                             }
-                            Err(error) => json!({"error": error}),
+                            Err(error) => record("error", error),
                         })
                         .collect();
                     // Releasing large syntax trees is pure work; keep it off the request path.
                     std::thread::spawn(move || drop(trees));
-                    envelope(Value::from(results))
+                    Reply::Tree(Value::from(results))
+                }
+                Ok(request) if request.op == "declarations" => {
+                    let sources = request.sources.ok_or("Missing sources")?;
+                    if sources.len() > MAX_BATCH_SOURCES {
+                        return Err("Native source batch limit exceeded".into());
+                    }
+                    let records: Vec<Json> =
+                        parallel(&sources, mago_extension_engine::declarations)
+                            .into_iter()
+                            .map(|record| match record {
+                                Ok(record) => json!({"result":record}),
+                                Err(error) => json!({"error":error}),
+                            })
+                            .collect();
+                    reply!({"schema":"1","result":records})
                 }
                 Ok(request) if request.op == "index-budget-nodes" => {
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, bindings, constructors, _, memo) = sessions
+                    let (program, bindings, constructors, _, _, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing project session")?;
                     memo.clear();
@@ -228,12 +309,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bindings,
                         constructors,
                     );
-                    envelope(Value::from(metadata))
+                    Reply::Tree(Value::from(metadata))
                 }
                 Ok(request) if request.op.starts_with("add-budget-") => {
                     let models = request.models.ok_or("Missing model batch")?;
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, _, _, _, memo) = sessions
+                    let (program, .., memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing native project session")?;
                     memo.clear();
@@ -247,10 +328,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("Native budget method limit exceeded".into());
                     }
                     target.extend(models);
-                    json!({"schema":"1","result":{}})
+                    reply!({"schema":"1","result":{}})
                 }
                 Ok(request) if request.op == "walk" => {
-                    let mut callback = |batch: Value| -> Result<Value, String> {
+                    let mut callback = |batch: Json| -> Result<Json, String> {
                         let query = json!({"schema":"1","callback":{"graph_batch":batch}});
                         serde_json::to_writer(&mut output, &query).map_err(|e| e.to_string())?;
                         output.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -265,25 +346,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if response.is_empty() {
                                 return Err("Graph callback disconnected".into());
                             }
-                            let response: Value =
+                            let response: Json =
                                 serde_json::from_str(&response).map_err(|e| e.to_string())?;
                             if let Some(result) = response.get("callback_result") {
                                 return Ok(result.clone());
                             }
-                            let nested = if response["op"] == "ast" {
-                                match mago_extension_engine::syntax::parse(
-                                    response["source"].as_str().ok_or("Missing nested source")?,
-                                ) {
-                                    Ok(nodes) => envelope(Value::from(nodes)),
-                                    Err(error) => json!({"schema":"1","error":error}),
-                                }
-                            } else {
+                            let request: Request =
+                                serde_json::from_value(response).map_err(|e| e.to_string())?;
+                            if !matches!(request.op.as_str(), "ast" | "asts") {
                                 return Err("Unsupported nested native operation".into());
-                            };
-                            serde_json::to_writer(&mut output, &nested)
-                                .map_err(|e| e.to_string())?;
-                            output.write_all(b"\n").map_err(|e| e.to_string())?;
-                            output.flush().map_err(|e| e.to_string())?;
+                            }
+                            let nested = syntax(request.source, request.sources)?;
+                            nested.write(&mut output).map_err(|e| e.to_string())?;
                         }
                     };
                     match mago_extension_engine::graph::walk(
@@ -292,13 +366,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         request.transitive,
                         &mut callback,
                     ) {
-                        Ok(result) => json!({"schema":"1","result":result}),
-                        Err(error) => json!({"schema":"1","error":error}),
+                        Ok(result) => reply!({"schema":"1","result":result}),
+                        Err(error) => reply!({"schema":"1","error":error}),
                     }
                 }
                 Ok(request) if request.op == "budget" => {
                     let session = request.session.unwrap_or_else(|| "legacy".into());
-                    let (program, _, _, metadata, memo) = sessions
+                    let (program, _, _, metadata, prefetched, memo) = sessions
                         .get_mut(&session)
                         .ok_or("Missing native project session")?;
                     let program = &*program;
@@ -312,19 +386,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(value) = metadata.get(&key) {
                             return value.clone();
                         }
-                        // The first query for a file also names every candidate expression of that
-                        // file, so the host answers them in one batch. (file, -1, -1) marks the file.
-                        let batch_marker = (file.to_owned(), -1, -1);
                         let mut callback_query = json!({"file":file,"start":start,"end":end+1});
-                        if !metadata.contains_key(&batch_marker)
-                            && let Some(candidates) = program.type_candidates.get(file)
-                        {
+                        if let Some(candidates) = prefetched.select(program, file, (start, end)) {
                             callback_query["prefetch"] = candidates
                                 .iter()
                                 .filter(|&&(s, e)| (s, e) != (start, end))
                                 .map(|&(s, e)| json!([s, e + 1]))
                                 .collect();
-                            metadata.insert(batch_marker, Value::Null);
                         }
                         let query = json!({"schema":"1","callback":callback_query});
                         if serde_json::to_writer(&mut output, &query).is_err()
@@ -344,9 +412,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let Some(mut value) = serde_json::from_str::<Value>(&response)
                             .ok()
-                            .and_then(|mut reply| {
-                                reply.get_mut("callback_result").map(Value::take)
-                            })
+                            .filter(|reply| reply.get("callback_result").is_some())
+                            .map(|mut reply| reply["callback_result"].take())
                         else {
                             return Value::Null;
                         };
@@ -354,17 +421,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             metadata.clear();
                         }
                         // Batched answers arrive as [start, exclusive end, object, scalar].
-                        if let Some(Value::Array(prefetched)) = value
-                            .as_object_mut()
-                            .and_then(|reply| reply.remove("prefetched"))
+                        if let Some(Value::Array(answers)) = value
+                            .get("prefetched")
+                            .is_some()
+                            .then(|| value["prefetched"].take())
                         {
-                            for entry in prefetched {
+                            for entry in &answers {
                                 if let (Some(s), Some(e)) = (entry[0].as_i64(), entry[1].as_i64())
                                     && e > s
                                 {
                                     metadata.insert(
                                         (file.to_owned(), s, e - 1),
-                                        json!({"object":entry[2],"scalar":entry[3]}),
+                                        Value::from(Map::from_iter([
+                                            ("object", entry[2].clone()),
+                                            ("scalar", entry[3].clone()),
+                                        ])),
                                     );
                                 }
                             }
@@ -392,62 +463,104 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("native-recursion-trace: {}", serde_json::to_string(path)?);
                         }
                     }
-                    json!({"schema":"1","result":estimate})
+                    reply!({"schema":"1","result":estimate})
                 }
                 Ok(request) if request.op == "cycles" => {
                     match request
                         .adjacency
                         .and_then(|graph| mago_extension_engine::cycles::find(graph).ok())
                     {
-                        Some(result) => json!({"schema":"1","result":result}),
-                        None => json!({"schema":"1","error":"Invalid or oversized cycle graph."}),
+                        Some(result) => reply!({"schema":"1","result":result}),
+                        None => reply!({"schema":"1","error":"Invalid or oversized cycle graph."}),
                     }
                 }
                 Ok(request) if request.op == "stats" => {
-                    json!({"schema":"1","result":{"cached_sources":cache.len(),"cache_bytes":bytes,"cache_hits":hits}})
+                    reply!({"schema":"1","result":{"cached_sources":cache.len(),"cache_bytes":bytes,"cache_hits":hits}})
                 }
                 Ok(request) if request.op == "analyze" => match request.source {
                     Some(source) => {
                         let key: [u8; 32] = Sha256::digest(source.as_bytes()).into();
-                        if let Some((value, _)) = cache.get(&key) {
+                        if let Some(record) = cache.get(&key) {
                             hits += 1;
-                            json!({"schema":"1","result":value})
+                            Reply::Encoded(record.clone())
                         } else {
                             match analyze(&source) {
                                 Ok(record) => {
-                                    let value = serde_json::to_value(record)?;
-                                    let size = serde_json::to_vec(&value)?.len();
+                                    let record: std::sync::Arc<str> =
+                                        serde_json::to_string(&record)?.into();
+                                    let size = record.len();
                                     if size <= 64 * 1024 * 1024 {
                                         if bytes + size > 64 * 1024 * 1024 || cache.len() >= 4096 {
                                             cache.clear();
                                             bytes = 0;
                                         }
-                                        cache.insert(key, (value.clone(), size));
+                                        cache.insert(key, record.clone());
                                         bytes += size;
                                     }
-                                    envelope(value)
+                                    Reply::Encoded(record)
                                 }
-                                Err(error) => json!({"schema":"1","error":error}),
+                                Err(error) => reply!({"schema":"1","error":error}),
                             }
                         }
                     }
-                    None => json!({"schema":"1","error":"Missing source snapshot."}),
+                    None => reply!({"schema":"1","error":"Missing source snapshot."}),
                 },
-                Ok(_) => json!({"schema":"1","error":"Unknown operation."}),
-                Err(error) => json!({"schema":"1","error":format!("Invalid request: {error}")}),
+                Ok(_) => reply!({"schema":"1","error":"Unknown operation."}),
+                Err(error) => reply!({"schema":"1","error":format!("Invalid request: {error}")}),
             }
         };
-        serde_json::to_writer(&mut output, &result)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
+        result.write(&mut output)?;
     }
-    Ok(())
 }
 
-/// Wraps a result without the deep copy `json!` makes of embedded values.
-fn envelope(result: Value) -> Value {
-    let mut object = serde_json::Map::with_capacity(2);
-    object.insert("schema".into(), Value::from("1"));
-    object.insert("result".into(), result);
-    Value::Object(object)
+/// One response line.
+enum Reply {
+    Json(Json),
+    Tree(Value),
+    /// One line per source with syntax nodes for `NativeParser::hydrate()`.
+    Syntax(Vec<Result<String, String>>),
+    /// The already encoded result.
+    Encoded(std::sync::Arc<str>),
+}
+
+impl Reply {
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Json(reply) => serde_json::to_writer(&mut *output, reply)?,
+            Self::Tree(result) => {
+                output.write_all(br#"{"schema":"1","result":"#)?;
+                serde_json::to_writer(&mut *output, result)?;
+                output.write_all(b"}")?;
+            }
+            Self::Syntax(files) => {
+                for (index, file) in files.iter().enumerate() {
+                    if index > 0 {
+                        output.write_all(b"\n")?;
+                    }
+                    match file {
+                        Ok(nodes) => {
+                            output.write_all(br#"{"schema":"1","result":"#)?;
+                            output.write_all(nodes.as_bytes())?;
+                            output.write_all(b"}")?;
+                        }
+                        Err(error) => serde_json::to_writer(
+                            &mut *output,
+                            &json!({"schema":"1","error":error}),
+                        )?,
+                    }
+                }
+            }
+            Self::Encoded(result) => {
+                output.write_all(br#"{"schema":"1","result":"#)?;
+                output.write_all(result.as_bytes())?;
+                output.write_all(b"}")?;
+            }
+        }
+        output.write_all(b"\n")?;
+        output.flush()
+    }
+}
+
+fn record(key: &'static str, value: impl Into<Value>) -> Value {
+    Map::from_iter([(key, value.into())]).into()
 }

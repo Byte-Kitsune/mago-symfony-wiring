@@ -38,9 +38,12 @@ final class TargetWiringHook implements AfterAnalysisHook
         foreach ($context->analysis->files as $file) {
             $context->cancellation->throwIfCancelled();
             if (!str_ends_with($file->file, '.php')) continue;
-            $source = $file->getSourceFile();
+            // The analysis keeps every fetched snapshot; a copy lets this one go after its file.
+            $source = (clone $file)->getSourceFile();
             $firstSource ??= $source;
             $sourceFiles++;
+            // An imported, aliased or qualified #[Target] on a constructor parameter always spells both words.
+            if (stripos($source->contents, 'Target') === false || stripos($source->contents, '__construct') === false) continue;
             if (\ByteKitsune\MagoNative\Engine::enabled()) {
                 try {
                     $constructors = \ByteKitsune\MagoNative\Engine::analyze($source->contents)['constructors'];

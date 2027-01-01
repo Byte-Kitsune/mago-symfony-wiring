@@ -1,5 +1,5 @@
+use crate::tree::Value;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 type Env = BTreeMap<String, String>;
@@ -145,11 +145,14 @@ pub struct Program {
     /// Per source file, the spans (start, inclusive end) of expressions whose host type the
     /// evaluator may request, so the host can answer them in one batch.
     #[serde(skip)]
-    pub type_candidates: BTreeMap<String, Vec<(i64, i64)>>,
+    type_candidates: BTreeMap<String, Vec<(i64, i64)>>,
+    /// Per source file, the spans of its methods and functions in index order.
+    #[serde(skip)]
+    callable_spans: BTreeMap<String, Vec<(i64, i64)>>,
 }
 
 /// Expression kinds whose object type the evaluator may ask the host for.
-const TYPE_CANDIDATE_KINDS: [&str; 3] = ["Expr_FuncCall", "Expr_ArrowFunction", "Expr_Closure"];
+const TYPE_CANDIDATE_KINDS: [&str; 1] = ["Expr_FuncCall"];
 const MAX_TYPE_CANDIDATES_PER_FILE: usize = 4096;
 
 /// Spans of one file's expressions whose host type the evaluator may request.
@@ -164,6 +167,14 @@ pub fn type_candidates(nodes: &[Value]) -> Vec<(i64, i64)> {
     candidates
 }
 
+/// Start and inclusive end offset of a node.
+fn span(node: &Value) -> Option<(i64, i64)> {
+    let attributes = &node["attributes"];
+    let start = attributes["startFilePos"].as_i64()?;
+    let end = attributes["endFilePos"].as_i64()?;
+    (start >= 0 && end >= start).then_some((start, end))
+}
+
 fn collect_type_candidates(node: &Value, result: &mut Vec<(i64, i64)>) {
     match node {
         Value::Array(items) => {
@@ -172,17 +183,15 @@ fn collect_type_candidates(node: &Value, result: &mut Vec<(i64, i64)>) {
             }
         }
         Value::Object(fields) => {
-            if TYPE_CANDIDATE_KINDS.contains(&kind(node))
-                && let (Some(start), Some(end)) = (
-                    node["attributes"]["startFilePos"].as_i64(),
-                    node["attributes"]["endFilePos"].as_i64(),
-                )
-                && start >= 0
-                && end >= start
-            {
-                result.push((start, end));
-            }
-            for (key, value) in fields {
+            let node_kind = kind(node);
+            // Of plain variables, the evaluator asks for those passed as arguments.
+            let candidate = if node_kind == "Arg" && kind(&node["value"]) == "Expr_Variable" {
+                Some(&node["value"])
+            } else {
+                TYPE_CANDIDATE_KINDS.contains(&node_kind).then_some(node)
+            };
+            result.extend(candidate.and_then(span));
+            for (key, value) in fields.iter() {
                 if key != "attributes" {
                     collect_type_candidates(value, result);
                 }
@@ -199,7 +208,7 @@ fn string(value: &Value) -> &str {
     value.as_str().unwrap_or("")
 }
 fn array(value: &Value) -> &[Value] {
-    value.as_array().map(Vec::as_slice).unwrap_or(&[])
+    value.as_array().unwrap_or(&[])
 }
 fn name(node: &Value) -> String {
     let resolved = &node["attributes"]["resolvedName"];
@@ -214,7 +223,7 @@ fn name(node: &Value) -> String {
 fn is_name(node: &Value) -> bool {
     kind(node).starts_with("Name")
 }
-/// Expressions whose value is never an object, so asking the host for an object type is pointless.
+/// Expressions that never have an object type, so asking the host for an object type is pointless.
 fn never_object(node: &Value) -> bool {
     let node_kind = kind(node);
     node_kind.starts_with("Scalar_")
@@ -230,6 +239,9 @@ fn never_object(node: &Value) -> bool {
                 | "Expr_Isset"
                 | "Expr_Empty"
                 | "Expr_BooleanNot"
+                // The host types these as callable signatures, not as `Closure` objects.
+                | "Expr_ArrowFunction"
+                | "Expr_Closure"
         )
         || node_kind == "Expr_ConstFetch"
             && ["null", "true", "false"]
@@ -261,6 +273,27 @@ struct Model<'a> {
 }
 
 impl Program {
+    /// All type candidates of a file.
+    pub fn type_candidates(&self, file: &str) -> &[(i64, i64)] {
+        self.type_candidates.get(file).map_or(&[], Vec::as_slice)
+    }
+    /// The start of the innermost method or function around an expression, and its candidates.
+    pub fn callable_type_candidates(
+        &self,
+        file: &str,
+        (start, end): (i64, i64),
+    ) -> Option<(i64, &[(i64, i64)])> {
+        let (first, last) = self
+            .callable_spans
+            .get(file)?
+            .iter()
+            .filter(|(first, last)| *first <= start && end <= *last)
+            .max_by_key(|(first, _)| *first)?;
+        let candidates = self.type_candidates(file);
+        let from = candidates.partition_point(|(candidate, _)| candidate < first);
+        let to = candidates.partition_point(|(candidate, _)| candidate <= last);
+        Some((*first, &candidates[from..to]))
+    }
     /// Select declaration candidates from the already indexed snapshot, avoiding source refetch/parsing in PHP.
     pub fn framework_hook_classes(&self, contracts: &[String]) -> Vec<Value> {
         let mut ancestry = BTreeMap::<String, Vec<String>>::new();
@@ -1280,7 +1313,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
                 }
                 let mut sum = Estimate::zero();
                 if let Some(object) = expr.as_object() {
-                    for (key, value) in object {
+                    for (key, value) in object.iter() {
                         if key == "attributes" {
                             continue;
                         }
@@ -1665,7 +1698,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             return None;
         }
         fn variable(name: &str) -> Value {
-            serde_json::json!({"nodeType":"Expr_Variable","name":name,"attributes":{}})
+            json_move!({"nodeType":"Expr_Variable","name":name,"attributes":{}})
         }
         let mut scope = Scope::default();
         let mut capture = |name: &str, mut value: Bound| {
@@ -1677,7 +1710,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         };
         // The span belongs to the closure; its host type must not be read as the call result.
         let mut call = node.clone();
-        call["attributes"] = serde_json::json!({"startLine": line(node)});
+        call["attributes"] = json_move!({"startLine": line(node)});
         if kind(node) == "Expr_MethodCall" {
             let receiver = self.bound(&node["var"], class, file, env);
             capture("\0receiver", receiver);
@@ -1687,8 +1720,8 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
         for (index, arg) in array(&node["args"]).iter().enumerate() {
             let name = format!("\0argument{index}");
             if kind(arg) == "ArgPlaceholder" {
-                parameters.push(serde_json::json!({"nodeType":"Param","var":variable(&name),"type":null,"default":null,"byRef":false,"variadic":false,"attributes":{}}));
-                call["args"][index] = serde_json::json!({"nodeType":"Arg","value":variable(&name),"name":arg["name"],"unpack":false,"byRef":false,"attributes":{}});
+                parameters.push(json_move!({"nodeType":"Param","var":variable(&name),"type":null,"default":null,"byRef":false,"variadic":false,"attributes":{}}));
+                call["args"][index] = json_move!({"nodeType":"Arg","value":variable(&name),"name":arg["name"].clone(),"unpack":false,"byRef":false,"attributes":{}});
             } else {
                 let value = self.bound(&arg["value"], class, file, env);
                 capture(&name, value);
@@ -1696,7 +1729,7 @@ impl<'a, F: FnMut(&str, &Value) -> Value> Evaluator<'a, F> {
             }
         }
         Some(Callable::Closure {
-            node: serde_json::json!({"nodeType":"Expr_ArrowFunction","params":parameters,"expr":call,"static":true,"attributes":node["attributes"]}),
+            node: json_move!({"nodeType":"Expr_ArrowFunction","params":parameters,"expr":call,"static":true,"attributes":node["attributes"].clone()}),
             scope,
             class: class.into(),
             file: file.into(),
@@ -3006,7 +3039,7 @@ fn variables(node: &Value, result: &mut Vec<String>) {
         result.push(string(&node["name"]).into());
     }
     if let Some(object) = node.as_object() {
-        for (key, value) in object {
+        for (key, value) in object.iter() {
             if key != "attributes" {
                 variables(value, result);
             }
@@ -3046,7 +3079,7 @@ fn invalidate_assignments(node: &Value, scope: &mut Scope) {
         invalidate_target(&node["var"], scope);
     }
     if let Some(object) = node.as_object() {
-        for (key, value) in object {
+        for (key, value) in object.iter() {
             if key != "attributes" {
                 invalidate_assignments(value, scope);
             }
@@ -3152,7 +3185,7 @@ fn breaker(node: &Value, name_: &str, function: bool) -> bool {
                 }
             }
             Value::Object(m) => {
-                for (key, item) in m {
+                for (key, item) in m.iter() {
                     if key != "attributes" {
                         find(item, result, function);
                     }
@@ -3260,7 +3293,7 @@ impl Program {
                     }
                 }
                 Value::Object(o) => {
-                    for (key, node) in o {
+                    for (key, node) in o.iter() {
                         if key != "attributes" {
                             classes(node, result);
                         }
@@ -3271,6 +3304,7 @@ impl Program {
         }
         functions(self, nodes, file);
         self.type_candidates.insert(file.to_owned(), candidates);
+        let mut callables = Vec::new();
         let mut declarations = Vec::new();
         for node in nodes {
             classes(node, &mut declarations);
@@ -3287,8 +3321,8 @@ impl Program {
                         .as_object()
                         .unwrap()
                         .iter()
-                        .filter(|(key, _)| key.as_str() != "stmts")
-                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .filter(|(key, _)| *key != "stmts")
+                        .map(|(key, value)| (key, value.clone()))
                         .collect(),
                 );
                 let methods = array(&declaration["stmts"])
@@ -3300,8 +3334,8 @@ impl Program {
                                 .as_object()
                                 .unwrap()
                                 .iter()
-                                .filter(|(key, _)| key.as_str() != "stmts")
-                                .map(|(key, value)| (key.clone(), value.clone()))
+                                .filter(|(key, _)| *key != "stmts")
+                                .map(|(key, value)| (key, value.clone()))
                                 .collect(),
                         );
                         if !string(&member["name"]["name"])
@@ -3392,6 +3426,7 @@ impl Program {
                 if kind(method) != "Stmt_ClassMethod" {
                     continue;
                 }
+                callables.extend(span(method));
                 let method_name = string(&method["name"]["name"]);
                 let key = method_key(&class, method_name);
                 let model = json_move!({"node":method.clone(),"class":class.as_str(),"file":file});
@@ -3482,8 +3517,25 @@ impl Program {
                 }
             }
         }
+        callables.extend(namespaced(nodes).filter_map(|node| {
+            (kind(node) == "Stmt_Function")
+                .then(|| span(node))
+                .flatten()
+        }));
+        self.callable_spans.insert(file.to_owned(), callables);
         metadata
     }
+}
+
+/// Top-level statements including those of namespace blocks.
+fn namespaced(nodes: &[Value]) -> impl Iterator<Item = &Value> {
+    nodes.iter().flat_map(|node| {
+        if kind(node) == "Stmt_Namespace" {
+            array(&node["stmts"])
+        } else {
+            std::slice::from_ref(node)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3547,9 +3599,9 @@ mod tests {
         .method("Sample\\Entry", "run", &[]);
         assert_eq!((result.lower, result.upper), (0, Some(0)), "{result:?}");
         assert!(
-            queried
-                .iter()
-                .all(|k| !never_object(&serde_json::json!({"nodeType": k, "name": {"name": "x"}}))),
+            queried.iter().all(|k| !never_object(
+                &json_move!({"nodeType": k.as_str(), "name": {"name": "x"}})
+            )),
             "{queried:?}"
         );
         assert!(

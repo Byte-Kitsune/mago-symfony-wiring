@@ -23,6 +23,14 @@ final class Parser
         return self::hydrate($nodes);
     }
 
+    /** Builds the nodes of one Engine::asts() reply. */
+    public static function fromReply(string $reply): array
+    {
+        $nodes = Engine::decodeAst($reply);
+        ++self::$nativeParses;
+        return self::hydrate($nodes);
+    }
+
     public static function hydrate(mixed $value): mixed
     {
         if (!is_array($value)) return $value;
@@ -39,11 +47,14 @@ final class Parser
         [$prototype, $public] = self::$reflections[$type] ??= self::schema($type);
         $node = clone $prototype;
         foreach ($value as $key => $child) {
-            if ($key === 'nodeType' || $key === 'attributes') continue;
+            if ($key === 'nodeType' || $key === 'attributes' || $key === '@') continue;
             if (!isset($public[$key])) throw new \RuntimeException('Invalid native node field: ' . $type . '::' . $key);
             $node->$key = is_array($child) ? self::hydrate($child) : $child;
         }
-        $node->setAttributes(self::hydrate($value['attributes'] ?? []));
+        $position = $value['@'] ?? null;
+        $node->setAttributes($position === null
+            ? self::hydrate($value['attributes'] ?? [])
+            : ['startFilePos' => $position[0], 'endFilePos' => $position[1], 'startLine' => $position[2], 'endLine' => $position[3]]);
         return $node;
     }
 
@@ -63,6 +74,15 @@ final class Parser
         if ($constructor !== null) foreach ($constructor->getParameters() as $parameter) {
             $key = $parameter->getName();
             if ($parameter->isDefaultValueAvailable() && isset($public[$key])) $node->$key = self::shareable($parameter->getDefaultValue(), $class);
+        }
+        // The engine leaves out fields that are null, false or an empty list.
+        foreach ($reflection->getProperties(\ReflectionProperty::IS_PUBLIC) as $property) {
+            $declared = $property->getType();
+            if ($property->isStatic() || $declared === null) continue;
+            $key = $property->getName();
+            if ($declared->allowsNull()) $node->$key = null;
+            elseif ($declared instanceof \ReflectionNamedType && $declared->getName() === 'array') $node->$key = [];
+            elseif ($declared instanceof \ReflectionNamedType && $declared->getName() === 'bool') $node->$key = false;
         }
         return [$node, $public];
     }

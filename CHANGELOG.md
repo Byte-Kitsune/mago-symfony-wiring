@@ -1,13 +1,14 @@
 # Changelog
 
-## 1.4.0 — 2026-12-29
+## 1.4.0 — 2027-01-01
 
-- **Requires Mago 1.70 or later** (`^1.70`, previously `^1.50`). CI covers 1.70.0 and the latest 1.x release.
+- **Requires Mago 1.70 or later** (`^1.70`, previously `^1.50`). Tested with 1.70.0 and 1.74.1.
+- **The analysis is almost twice as fast** (4.1 s → 2.2 s on a synthetic 3,600-file project, where Mago alone takes 1.3 s): files without a constructor, or without `#[Target]` where only that matters, are no longer parsed. Reports are unchanged.
 - Register `#[Required]` methods as class initializers. Mago no longer reports `missing-constructor` or `uninitialized-property` for properties that Symfony sets through them, including setters from traits.
 - Document `[linter.rules]` for `no-hardcoded-secret`: Mago configures `enabled`, `level` and `exclude` of extension rules natively.
 - Add a `mago language-server` regression test.
-- Shared engine 0.5.0 (assets from Architecture Graph v1.5.0), built on the Mago 1.71.0 parser. It uses its own cache directory; update all companion packages together (Architecture Graph 1.5.0, Doctrine Query Budget 1.3.0, Symfony Wiring 1.4.0).
-- The native parser accepts PHP 8.6 partial application placeholders (`f(?, $a)`, `f(name: ?)`). Such a file was reported as incomplete before.
+- Shared engine 0.5.0 (assets from Architecture Graph v1.5.0), built on the Mago 1.74.1 parser. It uses its own cache directory; update all companion packages together (Architecture Graph 1.5.0, Doctrine Query Budget 1.3.0, Symfony Wiring 1.4.0).
+- The native parser accepts PHP 8.6 partial application placeholders (`f(?, $a)`, `f(name: ?)`). Such a file was reported as incomplete before. The same holds for `clone(object: $a)`, non-ASCII heredoc labels and other syntax that Mago fixed up to 1.74.1.
 - **No macOS binaries any more.** On a Mac, build the engine once with `bin/install-native.php --build` (needs Rust); all three extensions use the result. This also works on Linux. The error for a missing binary names the command.
 - Checks, builds and releases run locally with `tools/check.sh`, `tools/build-engine.sh` and `tools/release.sh`; the GitHub Actions workflows are removed.
 - GNU Linux binaries need glibc 2.28 or later, whatever machine builds them.

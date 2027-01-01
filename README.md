@@ -1,6 +1,6 @@
 # Mago Symfony Wiring
 
-Dev-container evidence for Symfony service wiring in [Mago](https://mago.carthage.software/1.71.0/en/). This **Analyzer** plugin checks constructor `#[Target]` bindings and adds proven autowiring references to Mago's symbol graph. The analyzer reads a sanitized reference; it never boots Symfony or executes application PHP.
+Dev-container evidence for Symfony service wiring in [Mago](https://mago.carthage.software/1.74.1/en/). This **Analyzer** plugin checks constructor `#[Target]` bindings and adds proven autowiring references to Mago's symbol graph. The analyzer reads a sanitized reference; it never boots Symfony or executes application PHP.
 
 Start with the [small runnable example](examples/README.md) to see why a dev service override and a named `#[Target]` need explicit wiring evidence.
 
@@ -133,7 +133,7 @@ This proves parity only for **selected service IDs** and the exact inputs used f
 
 ## Use it in the editor
 
-`mago language-server` (experimental since Mago 1.70) runs this extension on every edit. The worker reads its configuration once, so list those files in `mago.toml`; Mago then reloads the project when they change:
+`mago language-server` (experimental since Mago 1.70) runs this extension while you edit; since Mago 1.74.1 its after-analysis checks follow once you pause for a second. The worker reads its configuration once, so list those files in `mago.toml`; Mago then reloads the project when they change:
 
 ```toml
 [language-server]

@@ -10,11 +10,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 rayon = "1.11"
-mago-syntax = { git = "https://github.com/carthage-software/mago", rev = "e28d4d419d058012d806d0c7843aa6724f06588a" }
-mago-names = { git = "https://github.com/carthage-software/mago", rev = "e28d4d419d058012d806d0c7843aa6724f06588a" }
-mago-allocator = { git = "https://github.com/carthage-software/mago", rev = "e28d4d419d058012d806d0c7843aa6724f06588a" }
-mago-span = { git = "https://github.com/carthage-software/mago", rev = "e28d4d419d058012d806d0c7843aa6724f06588a" }
-mago-database = { git = "https://github.com/carthage-software/mago", rev = "e28d4d419d058012d806d0c7843aa6724f06588a" }
+mago-syntax = { git = "https://github.com/carthage-software/mago", rev = "61b38474881918a984c0a162b1426990e0a790e2" }
+mago-names = { git = "https://github.com/carthage-software/mago", rev = "61b38474881918a984c0a162b1426990e0a790e2" }
+mago-allocator = { git = "https://github.com/carthage-software/mago", rev = "61b38474881918a984c0a162b1426990e0a790e2" }
+mago-span = { git = "https://github.com/carthage-software/mago", rev = "61b38474881918a984c0a162b1426990e0a790e2" }
+mago-database = { git = "https://github.com/carthage-software/mago", rev = "61b38474881918a984c0a162b1426990e0a790e2" }
 
 [profile.release]
 lto = "thin"

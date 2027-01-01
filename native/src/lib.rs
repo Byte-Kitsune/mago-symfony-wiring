@@ -4,6 +4,7 @@ pub mod budget;
 pub mod cycles;
 pub mod graph;
 pub mod syntax;
+pub mod tree;
 use mago_allocator::LocalArena;
 use mago_database::file::FileId;
 use mago_names::{ResolvedNames, resolver::NameResolver};
@@ -316,6 +317,51 @@ pub fn analyze(source: &str) -> Result<SourceRecord, String> {
     }
 }
 
+/// Names and offsets of every class-like and function declaration of one source, plus the offsets
+/// of syntax errors. Class-likes are grouped by kind, each group in source order.
+#[derive(Debug, Default, Serialize)]
+pub struct DeclarationRecord {
+    pub classes: Vec<(Option<String>, u32)>,
+    pub functions: Vec<(Option<String>, u32)>,
+    pub errors: Vec<u32>,
+}
+
+/// List the declarations of a source, also of one that does not parse completely.
+pub fn declarations(source: &str) -> Result<DeclarationRecord, String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err("Declaration source exceeds 8 MiB.".into());
+    }
+    let arena = LocalArena::new();
+    let program = parse_file_content(&arena, FileId::new(b"snapshot.php"), source.as_bytes());
+    let names = NameResolver::new(&arena).resolve(program);
+    let mut kinds: [Vec<(Option<String>, u32)>; 4] = Default::default();
+    let mut record = DeclarationRecord::default();
+    let mut pending = vec![Node::Program(program)];
+    let mut children = Vec::new();
+    while let Some(node) = pending.pop() {
+        let start = node.span().start.offset;
+        let named = |target: &mut Vec<_>, name: &LocalIdentifier<'_>| {
+            target.push((names.resolve(&name.span.start).map(text), start));
+        };
+        match node {
+            Node::Class(class) => named(&mut kinds[0], &class.name),
+            Node::Interface(interface) => named(&mut kinds[1], &interface.name),
+            Node::Trait(r#trait) => named(&mut kinds[2], &r#trait.name),
+            Node::Enum(r#enum) => named(&mut kinds[3], &r#enum.name),
+            Node::Function(function) => named(&mut record.functions, &function.name),
+            Node::Error(_)
+            | Node::MissingTerminator(_)
+            | Node::ClassLikeMemberMissingSelector(_)
+            | Node::ClassLikeConstantMissingSelector(_) => record.errors.push(start),
+            _ => {}
+        }
+        node.visit_children(|child| children.push(child));
+        pending.extend(children.drain(..).rev());
+    }
+    record.classes = kinds.into_iter().flatten().collect();
+    Ok(record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +400,21 @@ mod tests {
     fn malformed_and_oversized_sources_fail() {
         assert!(analyze("<?php class {").is_err());
         assert!(analyze(&" ".repeat(MAX_SOURCE_BYTES + 1)).is_err());
+    }
+    #[test]
+    fn declarations_cover_nested_ones_and_broken_sources() {
+        let record = declarations("<?php namespace N; interface I {} class A { function m() { function inner() {} new class {}; } } if (1) { enum E {} } final class B {}").unwrap();
+        let named = |list: &[(Option<String>, u32)]| {
+            list.iter()
+                .map(|(name, _)| name.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named(&record.classes), ["N\\A", "N\\B", "N\\I", "N\\E"]);
+        assert_eq!(named(&record.functions), ["N\\inner"]);
+        assert!(record.errors.is_empty());
+        let broken =
+            declarations("<?php class A { function m() { $this->; } } class B {}").unwrap();
+        assert!(!broken.errors.is_empty());
+        assert!(!broken.classes.is_empty());
     }
 }

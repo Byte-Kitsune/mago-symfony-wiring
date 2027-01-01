@@ -1,10 +1,8 @@
-//! A `json!` variant for building large syntax trees.
+//! A `json!` variant for building syntax trees.
 //!
-//! Adapted from serde_json's `json_internal!` (MIT OR Apache-2.0). The only
-//! behavioral difference: an embedded expression is converted with
-//! `Value::from` and therefore moved, instead of being serialized by
-//! reference. `serde_json::json!` deep-copies every nested `Value`, which made
-//! emitting a tree cost one copy of each subtree per ancestor.
+//! Adapted from serde_json's `json_internal!` (MIT OR Apache-2.0). It builds
+//! [`crate::tree::Value`] and converts an embedded expression with `Value::from`, which moves it
+//! instead of serializing it by reference.
 
 macro_rules! json_move {
     //////////////////////////////////////////////////////////////////////////
@@ -84,7 +82,7 @@ macro_rules! json_move {
 
     // Insert the current entry followed by trailing comma.
     (@object $object:ident [$($key:tt)+] ($value:expr) , $($rest:tt)*) => {
-        let _ = $object.insert(($($key)+).into(), $value);
+        $object.insert($($key)+, $value);
         json_move!(@object $object () ($($rest)*) ($($rest)*));
     };
 
@@ -95,7 +93,7 @@ macro_rules! json_move {
 
     // Insert the last entry without trailing comma.
     (@object $object:ident [$($key:tt)+] ($value:expr)) => {
-        let _ = $object.insert(($($key)+).into(), $value);
+        $object.insert($($key)+, $value);
     };
 
     // Next value is `null`.
@@ -181,32 +179,32 @@ macro_rules! json_move {
     //////////////////////////////////////////////////////////////////////////
 
     (null) => {
-        ::serde_json::Value::Null
+        $crate::tree::Value::Null
     };
 
     (true) => {
-        ::serde_json::Value::Bool(true)
+        $crate::tree::Value::Bool(true)
     };
 
     (false) => {
-        ::serde_json::Value::Bool(false)
+        $crate::tree::Value::Bool(false)
     };
 
     ([]) => {
-        ::serde_json::Value::Array(vec![])
+        $crate::tree::Value::Array($crate::tree::List::default())
     };
 
     ([ $($tt:tt)+ ]) => {
-        ::serde_json::Value::Array(json_move!(@array [] $($tt)+))
+        $crate::tree::Value::from(json_move!(@array [] $($tt)+))
     };
 
     ({}) => {
-        ::serde_json::Value::Object(::serde_json::Map::new())
+        $crate::tree::Value::Object($crate::tree::Map::new())
     };
 
     ({ $($tt:tt)+ }) => {
-        ::serde_json::Value::Object({
-            let mut object = ::serde_json::Map::new();
+        $crate::tree::Value::Object({
+            let mut object = $crate::tree::Map::new();
             json_move!(@object object () ($($tt)+) ($($tt)+));
             object
         })
@@ -215,6 +213,6 @@ macro_rules! json_move {
     // Any Serialize type: numbers, strings, struct literals, variables etc.
     // Must be below every other rule.
     ($other:expr) => {
-        ::serde_json::Value::from($other)
+        $crate::tree::Value::from($other)
     };
 }

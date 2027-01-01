@@ -8,16 +8,16 @@
     "packages": [
         {
             "name": "carthage-software/mago",
-            "version": "1.71.0",
+            "version": "1.74.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/carthage-software/mago.git",
-                "reference": "e28d4d419d058012d806d0c7843aa6724f06588a"
+                "reference": "61b38474881918a984c0a162b1426990e0a790e2"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/carthage-software/mago/zipball/e28d4d419d058012d806d0c7843aa6724f06588a",
-                "reference": "e28d4d419d058012d806d0c7843aa6724f06588a",
+                "url": "https://api.github.com/repos/carthage-software/mago/zipball/61b38474881918a984c0a162b1426990e0a790e2",
+                "reference": "61b38474881918a984c0a162b1426990e0a790e2",
                 "shasum": ""
             },
             "require": {
@@ -60,7 +60,7 @@
             ],
             "support": {
                 "issues": "https://github.com/carthage-software/mago/issues",
-                "source": "https://github.com/carthage-software/mago/tree/1.71.0"
+                "source": "https://github.com/carthage-software/mago/tree/1.74.1"
             },
             "funding": [
                 {
@@ -68,7 +68,7 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-12-26T13:21:08+00:00"
+            "time": "2026-12-30T18:56:33+00:00"
         },
         {
             "name": "nikic/php-parser",

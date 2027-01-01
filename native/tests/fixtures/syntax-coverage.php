@@ -114,6 +114,14 @@ final class Coverage implements Handler
         return eval('return 1;');
     }
 
+    private function newerSyntax(object $value, string $größe): string
+    {
+        $text = <<<ÄNDERUNG
+            größe $größe $ {$größe}
+            ÄNDERUNG;
+        return $value instanceof True ? "\X41$größe" : $text;
+    }
+
     private function risky(): void
     {
         goto done;

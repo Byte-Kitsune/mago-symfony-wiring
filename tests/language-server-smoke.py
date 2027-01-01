@@ -2,7 +2,9 @@
 """Edit a file repeatedly in `mago language-server`; the extension must keep answering in one worker.
 
 Usage: language-server-smoke.py PROJECT FILE DIAGNOSTIC_CODE [EDITS]
-Edits stay in memory and outnumber the 16 engine sessions of every worker in the pool. Each one moves the diagnostic by a line, so every round proves a new analysis.
+Edits stay in memory and outnumber the 16 engine sessions of the single worker this test configures. They empty and
+restore the file in turn: Mago moves known diagnostics along with an edit and runs after-analysis hooks only once
+edits pause for a second (since 1.74.1), so only a diagnostic that returns proves a new analysis.
 """
 import json
 import os
@@ -10,15 +12,22 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 project = Path(sys.argv[1]).resolve()
 file = project / sys.argv[2]
 code = sys.argv[3]
-edits = int(sys.argv[4]) if len(sys.argv) > 4 else 200
+edits = int(sys.argv[4]) if len(sys.argv) > 4 else 40
 mago = os.environ.get('MAGO_BIN', str(Path(__file__).resolve().parent.parent / 'vendor/bin/mago'))
-server = subprocess.Popen([mago, 'language-server'], cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+config = tempfile.NamedTemporaryFile('w', suffix='.toml')
+settings = (project / 'mago.toml').read_text()
+if settings.count('\ncommand = ') != 1:
+    raise RuntimeError('The project must configure exactly one extension host.')
+config.write(settings.replace('\ncommand = ', f'\nworkers = 1\nworking-directory = {json.dumps(str(project))}\ncommand = ', 1))
+config.flush()
+server = subprocess.Popen([mago, '--workspace', str(project), '--config', config.name, 'language-server'], cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 messages: queue.Queue = queue.Queue()
 
 
@@ -60,8 +69,12 @@ def wait(done, what: str) -> None:
     raise RuntimeError('Timed out: ' + what)
 
 
+def published(message: dict) -> bool:
+    return message.get('method') == 'textDocument/publishDiagnostics' and message['params']['uri'] == file.as_uri()
+
+
 def diagnostic_line(message: dict):
-    if message.get('method') != 'textDocument/publishDiagnostics' or message['params']['uri'] != file.as_uri():
+    if not published(message):
         return None
     return next((item['range']['start']['line'] for item in message['params']['diagnostics'] if item.get('code') == code), None)
 
@@ -77,9 +90,14 @@ try:
     first = []
     wait(lambda message: (line := diagnostic_line(message)) is not None and not first.append(line), 'first diagnostic')
     for edit in range(1, edits + 1):
-        text = source.replace('<?php\n', '<?php\n' + '\n' * edit, 1)
+        empty = edit % 2 == 1
+        text = '<?php\n' if empty else source.replace('<?php\n', '<?php\n' + '\n' * edit, 1)
         send({'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': file.as_uri(), 'version': edit}, 'contentChanges': [{'text': text}]}})
-        wait(lambda message: diagnostic_line(message) == first[0] + edit, f'diagnostic after edit {edit}')
+        if empty:
+            wait(lambda message: published(message) and diagnostic_line(message) is None, f'empty file after edit {edit}')
+            time.sleep(1.5)  # let the hooks see the empty file, so that the diagnostic cannot be a kept one
+        else:
+            wait(lambda message: diagnostic_line(message) == first[0] + edit, f'diagnostic after edit {edit}')
     print(f'Language server kept the extension through {edits} edits')
 finally:
     server.kill()

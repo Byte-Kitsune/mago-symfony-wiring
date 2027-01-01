@@ -31,7 +31,10 @@ final class AutowiringReferenceHook implements AfterFileAnalysisHook
         $map = $this->loader->load();
         if ($map->incomplete !== []) return;
         $constructorBindings = $this->loader->constructorClassBindings();
+        // Without a service or a compiled binding no parameter can resolve to a class.
+        if ($map->services === [] && $constructorBindings === []) return;
         $source = $context->analysis->getSourceFile();
+        if (stripos($source->contents, '__construct') === false) return;
         if (!class_exists(\ByteKitsune\MagoNative\Engine::class, false)) require_once dirname(__DIR__) . '/NativeEngine.php';
         if (\ByteKitsune\MagoNative\Engine::enabled()) {
             $this->nativeReferences($context, $source->contents, $map, $constructorBindings);

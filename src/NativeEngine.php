@@ -39,6 +39,32 @@ final class Engine
         return self::$instance->request(['op' => 'ast', 'source' => $source]);
     }
 
+    /**
+     * Parses several sources in parallel. Each reply stays encoded until decodeAst(), so a large batch does not
+     * occupy memory as PHP arrays.
+     *
+     * @param list<array{file: string, source: string}> $sources At most 512 entries.
+     * @return list<string>
+     */
+    public static function asts(array $sources): array
+    {
+        if ($sources === []) return [];
+        self::$instance ??= new self();
+        return self::$instance->request(['op' => 'asts', 'sources' => $sources], null, count($sources));
+    }
+
+    public static function decodeAst(string $reply): array
+    {
+        return self::result(json_decode($reply, true, 512, JSON_THROW_ON_ERROR));
+    }
+
+    /** @param list<array{file: string, source: string}> $sources @return list<array{result?: array{classes: list<array{?string, int}>, functions: list<array{?string, int}>, errors: list<int>}, error?: string}> */
+    public static function declarations(array $sources): array
+    {
+        self::$instance ??= new self();
+        return self::$instance->request(['op' => 'declarations', 'sources' => $sources]);
+    }
+
     public static function cycles(array $adjacency): array
     {
         self::$instance ??= new self();
@@ -69,6 +95,7 @@ final class Engine
         $this->process = $process;
         $this->pipes = $pipes;
         stream_set_timeout($this->pipes[1], 60);
+        stream_set_chunk_size($this->pipes[1], 65536);
         try { $info = $this->exchange(['op' => 'info'], null); } catch (\Throwable $error) { throw new \RuntimeException('Native engine is incompatible; install engine ' . Runtime::VERSION . ' or update MAGO_NATIVE_ENGINE.', 0, $error); }
         if (($info['version'] ?? null) !== Runtime::VERSION) throw new \RuntimeException('Native engine version mismatch; install engine ' . Runtime::VERSION . ' or update MAGO_NATIVE_ENGINE.');
     }
@@ -138,10 +165,11 @@ final class Engine
         return self::$instance->request($request, $callback);
     }
 
-    private function request(array $request, ?\Closure $callback = null): array
+    /** @param int $lines Above 0, that many raw reply lines are returned instead of one decoded result. */
+    private function request(array $request, ?\Closure $callback = null, int $lines = 0): array
     {
         if ($this->broken) throw new \RuntimeException('Native engine session is unavailable after a transport failure.');
-        if ($this->busy && $this->callbackDepth > 0 && \Fiber::getCurrent() === $this->owner) return $this->exchange($request, $callback);
+        if ($this->busy && $this->callbackDepth > 0 && \Fiber::getCurrent() === $this->owner) return $this->exchange($request, $callback, $lines);
         while ($this->busy) {
             $fiber = \Fiber::getCurrent();
             if ($fiber === null) throw new \RuntimeException('Native engine cannot be reentered outside a Fiber.');
@@ -151,7 +179,7 @@ final class Engine
         $this->busy = true;
         $this->owner = \Fiber::getCurrent();
         try {
-            return $this->exchange($request, $callback);
+            return $this->exchange($request, $callback, $lines);
         } catch (\PhpParser\Error | \LengthException $error) {
             throw $error;
         } catch (\Throwable $error) {
@@ -166,7 +194,7 @@ final class Engine
         }
     }
 
-    private function exchange(array $request, ?\Closure $callback): array
+    private function exchange(array $request, ?\Closure $callback, int $lines = 0): array
     {
         try {
             $bytes = json_encode($request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES) . "\n";
@@ -181,14 +209,13 @@ final class Engine
             $offset += $written;
         }
         fflush($this->pipes[0]);
+        if ($lines > 0) {
+            $replies = [];
+            while (count($replies) < $lines) $replies[] = $this->readLine();
+            return $replies;
+        }
         readResponse:
-        $reply = '';
-        do {
-            $chunk = fgets($this->pipes[1], 8192);
-            if ($chunk === false) throw new \RuntimeException('Native engine response failed or was truncated.');
-            $reply .= $chunk;
-            if (strlen($reply) > 128 * 1024 * 1024) throw new \RuntimeException('Native engine response exceeds 128 MiB.');
-        } while (!str_ends_with($reply, "\n"));
+        $reply = $this->readLine();
         $response = json_decode($reply, true, 512, JSON_THROW_ON_ERROR);
         if (($response['schema'] ?? null) !== '1') throw new \RuntimeException('Native engine schema mismatch.');
         if (isset($response['callback'])) {
@@ -200,6 +227,23 @@ final class Engine
             fflush($this->pipes[0]);
             goto readResponse;
         }
+        return self::result($response);
+    }
+
+    private function readLine(): string
+    {
+        $reply = '';
+        do {
+            $chunk = fgets($this->pipes[1], 65536);
+            if ($chunk === false) throw new \RuntimeException('Native engine response failed or was truncated.');
+            $reply .= $chunk;
+            if (strlen($reply) > 128 * 1024 * 1024) throw new \RuntimeException('Native engine response exceeds 128 MiB.');
+        } while (!str_ends_with($reply, "\n"));
+        return $reply;
+    }
+
+    private static function result(array $response): array
+    {
         if (isset($response['error'])) {
             if (str_contains($response['error'], 'exceeds')) throw new \LengthException($response['error']);
             throw new \PhpParser\Error($response['error']);

@@ -1,45 +1,53 @@
 //! Bounded native syntax frontend. The adapter receives semantic node records,
 //! not a second token stream to lex/parse in PHP.
+use crate::tree::Value;
 use mago_allocator::LocalArena;
 use mago_database::file::FileId;
 use mago_names::{ResolvedNames, resolver::NameResolver};
 use mago_span::{HasSpan, Span};
 use mago_syntax::{cst::*, parser::parse_file_content};
-use serde_json::Value;
+use std::borrow::Cow;
 
 type Result<T> = std::result::Result<T, String>;
-fn text(value: &[u8]) -> String {
-    String::from_utf8_lossy(value).into_owned()
+fn text(value: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(value)
 }
 struct Emitter<'a, 'b> {
     names: &'a ResolvedNames<'b>,
     source: &'a str,
-    trivia: Vec<(u32, u32, String, bool)>,
+    trivia: Vec<(u32, u32, Cow<'a, str>, bool)>,
     lines: Vec<usize>,
 }
 impl Emitter<'_, '_> {
-    fn node(&self, kind: &str, span: Span, fields: Value) -> Value {
+    fn node(&self, kind: &'static str, span: Span, fields: Value) -> Value {
         let mut node = fields;
-        node["nodeType"] = json_move!(kind);
+        node["nodeType"] = Value::Static(kind);
         let start = span.start.offset as usize;
         let end = span.end.offset as usize;
-        node["attributes"] = json_move!({"startFilePos":start,"endFilePos":end.saturating_sub(1),"startLine":self.lines.partition_point(|&offset| offset <= start),"endLine":self.lines.partition_point(|&offset| offset < end)});
+        node["attributes"] = Value::position(
+            start,
+            end.saturating_sub(1),
+            self.lines.partition_point(|&offset| offset <= start),
+            self.lines.partition_point(|&offset| offset < end),
+        );
+        if let Value::Object(fields) = &mut node {
+            fields.shrink();
+        }
         node
     }
     fn comments(&self, mut node: Value, start: u32) -> Value {
         let mut comments = Vec::new();
         let mut boundary = start;
-        for (a, b, content, doc) in self.trivia.iter().rev() {
-            if *b > boundary {
-                continue;
-            }
+        // Trivia is in source order; start at the last comment that ends before the declaration.
+        let preceding = self.trivia.partition_point(|(_, end, _, _)| *end <= start);
+        for (a, b, content, doc) in self.trivia[..preceding].iter().rev() {
             if !self.source.as_bytes()[*b as usize..boundary as usize]
                 .iter()
                 .all(u8::is_ascii_whitespace)
             {
                 break;
             }
-            comments.push(json_move!({"_comment":if *doc { "Doc" } else { "Comment" },"text":content.as_str(),"startLine":self.lines.partition_point(|&offset| offset <= *a as usize),"startFilePos":*a,"endLine":self.lines.partition_point(|&offset| offset < *b as usize),"endFilePos":b.saturating_sub(1)}));
+            comments.push(json_move!({"_comment":if *doc { "Doc" } else { "Comment" },"text":&**content,"startLine":self.lines.partition_point(|&offset| offset <= *a as usize),"startFilePos":*a,"endLine":self.lines.partition_point(|&offset| offset < *b as usize),"endFilePos":b.saturating_sub(1)}));
             boundary = *a;
         }
         comments.reverse();
@@ -51,9 +59,8 @@ impl Emitter<'_, '_> {
     }
     fn name(&self, id: &Identifier<'_>, function: bool) -> Value {
         let raw = text(id.value());
-        let resolved = text(self.names.resolve(&id.span().start).unwrap_or(id.value()))
-            .trim_start_matches('\\')
-            .to_owned();
+        let resolved = text(self.names.resolve(&id.span().start).unwrap_or(id.value()));
+        let resolved = resolved.trim_start_matches('\\');
         if function && id.is_local() && !self.names.is_imported(&id.span().start) {
             let mut node = self.node("Name", id.span(), json_move!({"name":raw}));
             node["attributes"]["namespacedName"] = self.node(
@@ -332,7 +339,7 @@ impl Emitter<'_, '_> {
             },
             Expression::Binary(b) => {
                 if matches!(b.operator,BinaryOperator::Instanceof(_)) { self.node("Expr_Instanceof",span,json_move!({"expr":self.expr(b.lhs)?,"class":self.class_expr(b.rhs)?})) }
-                else { let operator = match b.operator { BinaryOperator::Addition(_) => "Plus", BinaryOperator::Subtraction(_) => "Minus", BinaryOperator::Multiplication(_) => "Mul", BinaryOperator::Division(_) => "Div", BinaryOperator::Modulo(_) => "Mod", BinaryOperator::Equal(_) => "Equal", BinaryOperator::NotEqual(_) | BinaryOperator::AngledNotEqual(_) => "NotEqual", BinaryOperator::Identical(_) => "Identical", BinaryOperator::NotIdentical(_) => "NotIdentical", BinaryOperator::LessThan(_) => "Smaller", BinaryOperator::LessThanOrEqual(_) => "SmallerOrEqual", BinaryOperator::GreaterThan(_) => "Greater", BinaryOperator::GreaterThanOrEqual(_) => "GreaterOrEqual", BinaryOperator::And(_) => "BooleanAnd", BinaryOperator::Or(_) => "BooleanOr", BinaryOperator::NullCoalesce(_) => "Coalesce", BinaryOperator::StringConcat(_) => "Concat", BinaryOperator::Exponentiation(_) => "Pow", BinaryOperator::BitwiseAnd(_) => "BitwiseAnd", BinaryOperator::BitwiseOr(_) => "BitwiseOr", BinaryOperator::BitwiseXor(_) => "BitwiseXor", BinaryOperator::LeftShift(_) => "ShiftLeft", BinaryOperator::RightShift(_) => "ShiftRight", BinaryOperator::Spaceship(_) => "Spaceship", BinaryOperator::LowAnd(_) => "LogicalAnd", BinaryOperator::LowOr(_) => "LogicalOr", BinaryOperator::LowXor(_) => "LogicalXor", BinaryOperator::Instanceof(_) => unreachable!() }; self.node(&format!("Expr_BinaryOp_{operator}"),span,json_move!({"left":self.expr(b.lhs)?,"right":self.expr(b.rhs)?})) }
+                else { let operator = match b.operator { BinaryOperator::Addition(_) => "Expr_BinaryOp_Plus", BinaryOperator::Subtraction(_) => "Expr_BinaryOp_Minus", BinaryOperator::Multiplication(_) => "Expr_BinaryOp_Mul", BinaryOperator::Division(_) => "Expr_BinaryOp_Div", BinaryOperator::Modulo(_) => "Expr_BinaryOp_Mod", BinaryOperator::Equal(_) => "Expr_BinaryOp_Equal", BinaryOperator::NotEqual(_) | BinaryOperator::AngledNotEqual(_) => "Expr_BinaryOp_NotEqual", BinaryOperator::Identical(_) => "Expr_BinaryOp_Identical", BinaryOperator::NotIdentical(_) => "Expr_BinaryOp_NotIdentical", BinaryOperator::LessThan(_) => "Expr_BinaryOp_Smaller", BinaryOperator::LessThanOrEqual(_) => "Expr_BinaryOp_SmallerOrEqual", BinaryOperator::GreaterThan(_) => "Expr_BinaryOp_Greater", BinaryOperator::GreaterThanOrEqual(_) => "Expr_BinaryOp_GreaterOrEqual", BinaryOperator::And(_) => "Expr_BinaryOp_BooleanAnd", BinaryOperator::Or(_) => "Expr_BinaryOp_BooleanOr", BinaryOperator::NullCoalesce(_) => "Expr_BinaryOp_Coalesce", BinaryOperator::StringConcat(_) => "Expr_BinaryOp_Concat", BinaryOperator::Exponentiation(_) => "Expr_BinaryOp_Pow", BinaryOperator::BitwiseAnd(_) => "Expr_BinaryOp_BitwiseAnd", BinaryOperator::BitwiseOr(_) => "Expr_BinaryOp_BitwiseOr", BinaryOperator::BitwiseXor(_) => "Expr_BinaryOp_BitwiseXor", BinaryOperator::LeftShift(_) => "Expr_BinaryOp_ShiftLeft", BinaryOperator::RightShift(_) => "Expr_BinaryOp_ShiftRight", BinaryOperator::Spaceship(_) => "Expr_BinaryOp_Spaceship", BinaryOperator::LowAnd(_) => "Expr_BinaryOp_LogicalAnd", BinaryOperator::LowOr(_) => "Expr_BinaryOp_LogicalOr", BinaryOperator::LowXor(_) => "Expr_BinaryOp_LogicalXor", BinaryOperator::Instanceof(_) => unreachable!() }; self.node(operator,span,json_move!({"left":self.expr(b.lhs)?,"right":self.expr(b.rhs)?})) }
             },
             Expression::Yield(y) => match y {
                 Yield::Value(y) => self.node("Expr_Yield",span,json_move!({"key":null,"value":y.value.map(|v|self.expr(v)).transpose()?})),
@@ -529,13 +536,13 @@ pub fn parse(source: &str) -> Result<Vec<Value>> {
     let trivia = program
         .trivia
         .iter()
-        .filter(|t| format!("{:?}", t.kind).contains("Comment"))
+        .filter(|t| t.kind.is_comment())
         .map(|t| {
             (
                 t.span.start.offset,
                 t.span.end.offset,
                 text(t.value),
-                text(t.value).starts_with("/**"),
+                t.value.starts_with(b"/**"),
             )
         })
         .collect();
